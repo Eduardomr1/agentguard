@@ -28,6 +28,8 @@ export {
   validateFrenchNir,
   validateUkNino,
   validateAbaRouting,
+  validateCanadianSin,
+  validateMexicanRfc,
 } from "./rules/pii.js";
 export * from "./types.js";
 export * from "./guard.js";
