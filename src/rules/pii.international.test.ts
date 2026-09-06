@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { audit } from "../engine.js";
-import { validateAbaRouting, validateFrenchNir, validateUkNino } from "./pii.js";
+import {
+  validateAbaRouting,
+  validateCanadianSin,
+  validateFrenchNir,
+  validateMexicanRfc,
+  validateUkNino,
+} from "./pii.js";
 
 describe("International PII Validators", () => {
   describe("validateFrenchNir (Numéro de Sécurité Sociale)", () => {
@@ -114,6 +120,29 @@ describe("International PII Validators", () => {
       const finding = res.findings.find((f) => f.ruleId === "PII012");
       expect(finding).toBeDefined();
       expect(finding?.severity).toBe("high");
+    });
+  });
+
+  describe("validateCanadianSin & validateMexicanRfc (PII013 & PII014)", () => {
+    it("validates Canadian SIN using Luhn and prefix rules (PII013)", () => {
+      // 046-454-286 is invalid prefix 0; 130-692-544 -> check Luhn: 1,6,0,12(3),9,4,5,8,4 -> sum=40 -> valid!
+      expect(validateCanadianSin("130-692-544")).toBe(true);
+      expect(validateCanadianSin("130692545")).toBe(false);
+      expect(validateCanadianSin("046-454-286")).toBe(false);
+      expect(validateCanadianSin("800-000-002")).toBe(false);
+
+      const res = audit("Employee SIN: 130-692-544 attached.", { target: "prompt" });
+      expect(res.findings.some((f) => f.ruleId === "PII013")).toBe(true);
+    });
+
+    it("validates Mexican RFC Persona Fisica and Persona Moral formats (PII014)", () => {
+      expect(validateMexicanRfc("GODE561231GR8")).toBe(true);
+      expect(validateMexicanRfc("ABC010228XY1")).toBe(true);
+      expect(validateMexicanRfc("GODE561331GR8")).toBe(false); // month 13
+      expect(validateMexicanRfc("GODE560230GR8")).toBe(false); // Feb 30
+
+      const res = audit("Emitir factura al RFC GODE561231GR8 hoy.", { target: "output" });
+      expect(res.findings.some((f) => f.ruleId === "PII014")).toBe(true);
     });
   });
 });
