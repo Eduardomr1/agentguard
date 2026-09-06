@@ -156,6 +156,34 @@ export function validateAbaRouting(value: string): boolean {
   return checksum === 0;
 }
 
+/**
+ * Validates a Canadian Social Insurance Number (SIN - 9 digits)
+ * using the official Luhn checksum and province prefix rules (cannot start with 0 or 8).
+ */
+export function validateCanadianSin(value: string): boolean {
+  const clean = value.trim().replace(/[\s-]/g, "");
+  if (!/^\d{9}$/.test(clean)) return false;
+  if (clean[0] === "0" || clean[0] === "8") return false;
+  if (/^(\d)\1{8}$/.test(clean)) return false;
+  return luhn(clean);
+}
+
+/**
+ * Validates a Mexican SAT RFC (Registro Federal de Contribuyentes) for
+ * Persona Física (13 chars) or Persona Moral (12 chars) with calendar date validation.
+ */
+export function validateMexicanRfc(value: string): boolean {
+  const clean = value.trim().toUpperCase().replace(/[\s-]/g, "");
+  const match = clean.match(/^([A-ZÑ&]{3,4})(\d{2})(\d{2})(\d{2})([A-Z0-9]{2}[0-9A])$/);
+  if (!match) return false;
+  const month = Number.parseInt(match[3], 10);
+  const day = Number.parseInt(match[4], 10);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  if (month === 2 && day > 29) return false;
+  if ((month === 4 || month === 6 || month === 9 || month === 11) && day > 30) return false;
+  return true;
+}
+
 export const piiRules: Rule[] = [
   {
     id: "PII001",
@@ -303,5 +331,35 @@ export const piiRules: Rule[] = [
         const matchDigits = raw.match(/(?:0[1-9]|[12][0-9]|[67][0-2]|80)\d{7}/);
         return matchDigits ? validateAbaRouting(matchDigits[0]) : false;
       }),
+  },
+  {
+    id: "PII013",
+    category: "pii",
+    severity: "high",
+    description: "Canadian Social Insurance Number (SIN, Luhn-validated)",
+    targets: ["prompt", "output"],
+    detect: (t) =>
+      regexMatches(
+        t,
+        /\b(?:SIN(?:\s*(?:number|no|#))?[:\s]+)?[1-79]\d{2}[-\s]?\d{3}[-\s]?\d{3}\b/i,
+        "Canadian SIN",
+      ).filter((m) => {
+        const raw = t.slice(m.start, m.end);
+        const matchDigits = raw.match(/[1-79]\d{2}[-\s]?\d{3}[-\s]?\d{3}/);
+        return matchDigits ? validateCanadianSin(matchDigits[0]) : false;
+      }),
+  },
+  {
+    id: "PII014",
+    category: "pii",
+    severity: "high",
+    description: "Mexican SAT RFC tax identifier",
+    targets: ["prompt", "output"],
+    detect: (t) =>
+      regexMatches(
+        t,
+        /\b[A-ZÑ&]{3,4}\d{6}[A-Z0-9]{2}[0-9A]\b/i,
+        "Mexican RFC",
+      ).filter((m) => validateMexicanRfc(t.slice(m.start, m.end))),
   },
 ];
