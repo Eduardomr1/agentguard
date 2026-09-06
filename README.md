@@ -601,6 +601,8 @@ Rules apply to `prompt`, `output` or both (Target column).
 | PII010 | PII | high | prompt, output | French NIR / Social Security Number (Modulo-97 validated) |
 | PII011 | PII | high | prompt, output | UK National Insurance Number (HMRC validated format) |
 | PII012 | PII | high | prompt, output | US Bank Routing Number (ABA transit Modulo-10 validated) |
+| PII013 | PII | high | prompt, output | Canadian Social Insurance Number (SIN, Luhn-validated) |
+| PII014 | PII | high | prompt, output | Mexican SAT RFC tax identifier |
 | SCH001 | Schema | high | output (with `--schema`) | Text is not valid JSON |
 | SCH002 | Schema | high | output (with `--schema`) | JSON violates the schema (one finding per error) |
 | CAN001 | Exfiltration | critical | output | Canary token leak in generated output |
