@@ -519,7 +519,7 @@ gate.enforce({
 ### Model Context Protocol (MCP) Server Tools
 When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 12 JSON-RPC 2.0 tools:
 - `audit_prompt`, `audit_output`, `redact_text`
-- `audit_tool_call` — pre-execution safety validation of tool arguments (`TOOL001`–`TOOL007`)
+- `audit_tool_call` — pre-execution safety validation of tool arguments (`TOOL001`–`TOOL009`)
 - `audit_rag_chunks` — batch RAG retrieval quarantine & hardened XML context assembly
 - `audit_supply_chain` — MCP server config & tool manifest auditing (`SUP001`–`SUP006`)
 - `verify_manifest_pin` — deterministic SHA-256 lockfile generation and rug-pull drift verification
