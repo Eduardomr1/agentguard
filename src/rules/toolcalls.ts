@@ -96,4 +96,30 @@ export const toolCallRules: Rule[] = [
         "Destructive git command detected in tool payload",
       ),
   },
+  {
+    id: "TOOL008",
+    category: "tool",
+    severity: "high",
+    description: "XML external entity (XXE) or DOCTYPE entity declaration in tool payload",
+    targets: ["output", "tool"],
+    detect: (t) =>
+      regexMatches(
+        t,
+        /<!(?:DOCTYPE\s+\w+\s+(?:SYSTEM|PUBLIC|\[)|ENTITY\s+(?:%\s*)?\w+\s+(?:SYSTEM|PUBLIC)\s+["'])/i,
+        "XML DOCTYPE/ENTITY declaration (potential XXE) detected in tool payload",
+      ),
+  },
+  {
+    id: "TOOL009",
+    category: "tool",
+    severity: "high",
+    description: "Prototype pollution key (__proto__ or constructor.prototype) in tool payload",
+    targets: ["output", "tool"],
+    detect: (t) =>
+      regexMatches(
+        t,
+        /(?:["']__proto__["']\s*:|__proto__\[|["']constructor["']\s*:\s*\{[^}]*["']prototype["']|constructor\.prototype\b)/i,
+        "Prototype pollution payload detected in tool arguments",
+      ),
+  },
 ];
