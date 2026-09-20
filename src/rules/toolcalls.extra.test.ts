@@ -117,4 +117,38 @@ describe("Agentic Tool Call Guardrails (TOOL005 - TOOL007)", () => {
     expect(safeResult.ok).toBe(true);
     expect(safeResult.findings).toHaveLength(0);
   });
+
+  it("blocks XXE/DOCTYPE declarations (TOOL008) and prototype-pollution keys (TOOL009)", () => {
+    expect(() =>
+      auditToolCall(
+        {
+          name: "parse_xml",
+          arguments: {
+            xml: '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><foo>&xxe;</foo>',
+          },
+        },
+        { onViolation: "throw", failOn: "high" },
+      ),
+    ).toThrow(/TOOL008/);
+
+    expect(() =>
+      auditToolCall(
+        {
+          name: "merge_config",
+          arguments: '{"__proto__":{"isAdmin":true}}',
+        },
+        { onViolation: "throw", failOn: "high" },
+      ),
+    ).toThrow(/TOOL009/);
+
+    expect(() =>
+      auditToolCall(
+        {
+          name: "update_settings",
+          arguments: '{"constructor":{"prototype":{"role":"admin"}}}',
+        },
+        { onViolation: "throw", failOn: "high" },
+      ),
+    ).toThrow(/TOOL009/);
+  });
 });
