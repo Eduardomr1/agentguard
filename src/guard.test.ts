@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { AgentGuardError, auditToolCall, guardLLM, guardStream } from "./guard.js";
+import { AgentGuardError, auditBatch, auditToolCall, guardLLM, guardStream } from "./guard.js";
 
 const KEY = "AKIAIOSFODNN7EXAMPLE";
 async function* gen(parts: string[]) {
@@ -82,6 +82,43 @@ describe("auditToolCall", () => {
       { onViolation: "report" }
     );
     expect(res.findings.some((f) => f.ruleId === "TOOL002")).toBe(true);
+  });
+});
+
+describe("auditBatch and guardStream policy enforcement", () => {
+  it("audits mixed batches with report/redact/throw modes and respects policy allowlists", () => {
+    const report = auditBatch(
+      [
+        { id: "p1", text: "Hello world", target: "prompt" },
+        { id: "o1", text: `Leaked key: ${KEY}`, target: "output" },
+      ],
+      { onViolation: "redact" },
+    );
+    expect(report.ok).toBe(false);
+    expect(report.total).toBe(2);
+    expect(report.passedCount).toBe(1);
+    expect(report.failedCount).toBe(1);
+    expect(report.results[1]?.sanitizedText).toContain("[REDACTED:");
+
+    const allowlisted = auditBatch(
+      [{ text: `Allowed placeholder ${KEY}`, target: "output" }],
+      { policy: { allowlist: { values: [KEY] } } },
+    );
+    expect(allowlisted.ok).toBe(true);
+
+    expect(() =>
+      auditBatch([{ text: `Key ${KEY}`, target: "output" }], { onViolation: "throw" }),
+    ).toThrow(AgentGuardError);
+  });
+
+  it("honors policy allowlists across split chunks in guardStream", async () => {
+    const out = await collect(
+      guardStream(gen(["token ", KEY.slice(0, 6), KEY.slice(6), " end"]), {
+        policy: { allowlist: { values: [KEY] } },
+        overlap: 8,
+      }),
+    );
+    expect(out).toBe(`token ${KEY} end`);
   });
 });
 
