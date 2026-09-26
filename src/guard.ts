@@ -151,3 +151,70 @@ export async function* guardStream(
   const tail = release(raw.length, final.findings);
   if (tail) yield tail;
 }
+
+export interface BatchAuditItem {
+  readonly id?: string;
+  readonly text: string;
+  readonly target?: Target;
+}
+
+export interface BatchAuditEntryResult {
+  readonly id: string;
+  readonly target: Target;
+  readonly ok: boolean;
+  readonly blocked: boolean;
+  readonly result: AuditResult;
+  readonly sanitizedText: string;
+}
+
+export interface BatchAuditReport {
+  readonly ok: boolean;
+  readonly total: number;
+  readonly passedCount: number;
+  readonly failedCount: number;
+  readonly results: readonly BatchAuditEntryResult[];
+}
+
+/**
+ * Audit a batch of prompts/outputs/tool payloads uniformly with optional redaction.
+ */
+export function auditBatch(
+  items: readonly BatchAuditItem[],
+  opts: GuardOptions = {},
+): BatchAuditReport {
+  const failOn = opts.failOn ?? "high";
+  const mode = opts.onViolation ?? "report";
+  const results: BatchAuditEntryResult[] = [];
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!;
+    const target: Target = item.target ?? "prompt";
+    const res = run(item.text, target, opts);
+    const blocked = exceeds(res, failOn);
+    if (blocked && mode === "throw") {
+      throw new AgentGuardError(target, res.findings);
+    }
+    const sanitizedText =
+      mode === "redact" && res.findings.length > 0
+        ? redactText(item.text, res.findings)
+        : item.text;
+
+    results.push({
+      id: item.id ?? `item-${i + 1}`,
+      target,
+      ok: res.ok,
+      blocked,
+      result: res,
+      sanitizedText,
+    });
+  }
+
+  const failedCount = results.filter((r) => r.blocked).length;
+  return {
+    ok: failedCount === 0,
+    total: results.length,
+    passedCount: results.length - failedCount,
+    failedCount,
+    results,
+  };
+}
