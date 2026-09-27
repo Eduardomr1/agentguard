@@ -233,4 +233,24 @@ export const secretRules: Rule[] = [
     "Supabase personal access token or service role secret",
     /(?:\bsbp_[a-f0-9]{40}\b|\bsupabase[_-]service[_-]role[_-]key\s*[:=]\s*["'][^"'\s]+["'])/i,
   ),
+  secret(
+    "SEC019",
+    "DigitalOcean personal, OAuth or refresh access token",
+    /\bdo[por]_v1_[a-f0-9]{64}\b/,
+  ),
+  secret(
+    "SEC020",
+    "Databricks personal access token",
+    /\bdapi[a-f0-9]{32}(?:-\d)?\b/,
+  ),
+  secret(
+    "SEC021",
+    "PyPI API upload token",
+    /\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{32,}\b/,
+  ),
+  secret(
+    "SEC022",
+    "HashiCorp Vault service or batch token",
+    /\b(?:hvs|hvb)\.[A-Za-z0-9_-]{20,}\b/,
+  ),
 ];
