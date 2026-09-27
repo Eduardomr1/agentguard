@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { audit } from "../engine.js";
+import { redactText } from "../redact.js";
 
 describe("Modern Cloud & DevOps Secret Rules (SEC015 - SEC018)", () => {
   it("detects GitLab personal, pipeline trigger and agent access tokens (SEC015)", () => {
@@ -60,5 +61,25 @@ describe("Modern Cloud & DevOps Secret Rules (SEC015 - SEC018)", () => {
     const resRole = audit(sbRolePrompt, { target: "prompt" });
     expect(resRole.ok).toBe(false);
     expect(resRole.findings.some((f) => f.ruleId === "SEC018")).toBe(true);
+  });
+
+  it("detects DigitalOcean, Databricks, PyPI, and HashiCorp Vault tokens (SEC019 - SEC022)", () => {
+    const doTok = ["dop", "v1", "a".repeat(64)].join("_");
+    const dbTok = ["dapi", "0123456789abcdef0123456789abcdef"].join("");
+    const pypiTok = ["pypi-AgEIcHlwaS5vcmc", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].join("");
+    const vaultTok = ["hvs", "CAESIJ0123456789abcdefGHIJKLMN"].join(".");
+
+    const doRes = audit(`DO=${doTok}`, { target: "output" });
+    expect(doRes.findings.some((f) => f.ruleId === "SEC019")).toBe(true);
+
+    const dbRes = audit(`DATABRICKS=${dbTok}`, { target: "output" });
+    expect(dbRes.findings.some((f) => f.ruleId === "SEC020")).toBe(true);
+
+    const pypiRes = audit(`TWINE_PASSWORD=${pypiTok}`, { target: "output" });
+    expect(pypiRes.findings.some((f) => f.ruleId === "SEC021")).toBe(true);
+
+    const vaultRes = audit(`VAULT_TOKEN=${vaultTok}`, { target: "output" });
+    expect(vaultRes.findings.some((f) => f.ruleId === "SEC022")).toBe(true);
+    expect(redactText(`VAULT_TOKEN=${vaultTok}`, vaultRes.findings)).toContain("[REDACTED:SEC022]");
   });
 });
