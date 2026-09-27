@@ -585,6 +585,10 @@ Rules apply to `prompt`, `output` or both (Target column).
 | SEC016 | Secret | high | prompt, output | Cloudflare API token or Global API key |
 | SEC017 | Secret | critical | prompt, output | Twilio Account SID or API Secret Key |
 | SEC018 | Secret | critical | prompt, output | Supabase personal access token or service role secret |
+| SEC019 | Secret | critical | prompt, output | DigitalOcean personal, OAuth or refresh access token |
+| SEC020 | Secret | critical | prompt, output | Databricks personal access token |
+| SEC021 | Secret | critical | prompt, output | PyPI API upload token |
+| SEC022 | Secret | critical | prompt, output | HashiCorp Vault service or batch token |
 | PII001 | PII | medium | prompt, output | Email address |
 | PII002 | PII | high | prompt, output | Credit card number (Luhn-validated) |
 | PII003 | PII | high | prompt, output | US Social Security Number |
