@@ -143,3 +143,60 @@ export function diffTexts(
   const target = audit(targetText, auditOpts);
   return diffAuditResults(baseline, target, failOn);
 }
+
+/**
+ * Format an `AuditDiffResult` as a concise terminal summary.
+ */
+export function formatAuditDiffTerminal(diff: AuditDiffResult): string {
+  const { summary } = diff;
+  const deltaSign = summary.scoreDelta > 0 ? `+${summary.scoreDelta}` : `${summary.scoreDelta}`;
+  const lines = [
+    "=== AgentGuard Audit Diff ===",
+    `Status: ${diff.ok ? "PASS (no new regressions)" : `FAIL (new findings >= ${diff.failOn})`}`,
+    `Score: ${summary.baselineScore} -> ${summary.targetScore} (${deltaSign})`,
+    `Findings: baseline=${summary.baselineCount}, target=${summary.targetCount} | new=${summary.newCount}, resolved=${summary.resolvedCount}, unchanged=${summary.unchangedCount}`,
+  ];
+  for (const f of diff.newFindings) {
+    lines.push(`+ [${f.severity.toUpperCase()}] ${f.ruleId} ${f.message} (${f.match})`);
+  }
+  for (const f of diff.resolvedFindings) {
+    lines.push(`- [${f.severity.toUpperCase()}] ${f.ruleId} ${f.message} (${f.match})`);
+  }
+  return lines.join("\n");
+}
+
+/**
+ * Format an `AuditDiffResult` as a Markdown pull-request regression summary.
+ */
+export function formatAuditDiffMarkdown(diff: AuditDiffResult): string {
+  const { summary } = diff;
+  const deltaSign = summary.scoreDelta > 0 ? `+${summary.scoreDelta}` : `${summary.scoreDelta}`;
+  const lines = [
+    "## AgentGuard Security Diff",
+    "",
+    `- **Verdict:** ${diff.ok ? "PASS" : `FAIL (new findings >= ${diff.failOn})`}`,
+    `- **Security Score:** ${summary.baselineScore} -> ${summary.targetScore} (${deltaSign})`,
+    `- **New:** ${summary.newCount} | **Resolved:** ${summary.resolvedCount} | **Unchanged:** ${summary.unchangedCount}`,
+    "",
+  ];
+
+  if (diff.newFindings.length > 0) {
+    lines.push("### New Findings", "");
+    lines.push("| Severity | Rule | Message | Snippet |");
+    lines.push("|---|---|---|---|");
+    for (const f of diff.newFindings) {
+      lines.push(`| ${f.severity} | ${f.ruleId} | ${f.message} | \`${f.match}\` |`);
+    }
+    lines.push("");
+  }
+
+  if (diff.resolvedFindings.length > 0) {
+    lines.push("### Resolved Findings", "");
+    for (const f of diff.resolvedFindings) {
+      lines.push(`- \`${f.ruleId}\` (${f.severity}): ${f.message}`);
+    }
+    lines.push("");
+  }
+
+  return lines.join("\n");
+}
