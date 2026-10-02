@@ -31,10 +31,15 @@ import type {
 } from "./toolCallPolicyGuard.js";
 import { auditMemoryBatch, auditMemoryEntry } from "./memoryGuard.js";
 import type { MemoryEntryInput, MemoryGuardOptions } from "./memoryGuard.js";
+import {
+  diffTexts,
+  formatAuditDiffMarkdown,
+  formatAuditDiffTerminal,
+} from "./promptDiff.js";
 import type { Category, PolicyConfig, Severity, Target } from "./types.js";
 import { AgentGuardWatcher } from "./watch.js";
 
-const USAGE = `agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation|inspect-tool|memory] [options]
+const USAGE = `agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation|inspect-tool|memory|diff] [options]
 
 Commands:
   agentguard [file|-]            audit a single file or stdin
@@ -47,6 +52,7 @@ Commands:
   agentguard delegation [file]   verify multi-agent delegation scopes, hops, handoff & token (JSON)
   agentguard inspect-tool [file] inspect a tool call JSON payload for injection, tier, path & fan-out policy
   agentguard memory [file]       audit persistent agent memory entries (JSON) for poisoning, leaks & integrity
+  agentguard diff <base> <new>   compare baseline vs target prompt/output for newly introduced regressions
 
 Options:
   --target prompt|output         what is being audited (default: prompt)
@@ -704,6 +710,51 @@ export async function runCli(
     return verdict.ok ? 0 : 1;
   }
 
+  // Security regression diff command comparing baseline vs target files
+  if (positionals[0] === "diff") {
+    const baseSrc = positionals[1];
+    const targetSrc = positionals[2];
+    if (!baseSrc || !targetSrc) {
+      logErr("Usage: agentguard diff <baseline-file> <target-file>");
+      return 2;
+    }
+
+    let baseText = "";
+    let targetText = "";
+    try {
+      baseText = readSrc(baseSrc);
+      targetText = readSrc(targetSrc);
+    } catch (e) {
+      logErr(`Error reading diff input: ${(e as Error).message}`);
+      return 2;
+    }
+
+    const diffFailOn = (values["fail-on"] ?? cfg.failOn ?? "high") as Severity;
+    const diffResult = diffTexts(baseText, targetText, {
+      target: values.target as Target,
+      disable,
+      rules,
+      policy,
+      failOn: diffFailOn,
+    });
+
+    if (values.markdown) {
+      const md = formatAuditDiffMarkdown(diffResult);
+      if (values.markdown === "-" || values.markdown === "stdout") {
+        io.stdout(md);
+      } else {
+        writeFileSync(values.markdown, md, "utf8");
+        logOut(`[OK] Diff Markdown summary written to ${values.markdown}`);
+      }
+    } else if (values.json) {
+      logOut(JSON.stringify(diffResult, null, 2));
+    } else {
+      logOut(formatAuditDiffTerminal(diffResult));
+    }
+
+    return diffResult.ok ? 0 : 1;
+  }
+
   // Persistent agent memory poisoning & integrity audit command
   if (positionals[0] === "memory") {
     const src = positionals[1] ?? "-";
@@ -993,6 +1044,51 @@ export async function runCli(
     }
 
     return verdict.ok ? 0 : 1;
+  }
+
+  // Security regression diff command comparing baseline vs target files
+  if (positionals[0] === "diff") {
+    const baseSrc = positionals[1];
+    const targetSrc = positionals[2];
+    if (!baseSrc || !targetSrc) {
+      logErr("Usage: agentguard diff <baseline-file> <target-file>");
+      return 2;
+    }
+
+    let baseText = "";
+    let targetText = "";
+    try {
+      baseText = readSrc(baseSrc);
+      targetText = readSrc(targetSrc);
+    } catch (e) {
+      logErr(`Error reading diff input: ${(e as Error).message}`);
+      return 2;
+    }
+
+    const diffFailOn = (values["fail-on"] ?? cfg.failOn ?? "high") as Severity;
+    const diffResult = diffTexts(baseText, targetText, {
+      target: values.target as Target,
+      disable,
+      rules,
+      policy,
+      failOn: diffFailOn,
+    });
+
+    if (values.markdown) {
+      const md = formatAuditDiffMarkdown(diffResult);
+      if (values.markdown === "-" || values.markdown === "stdout") {
+        io.stdout(md);
+      } else {
+        writeFileSync(values.markdown, md, "utf8");
+        logOut(`[OK] Diff Markdown summary written to ${values.markdown}`);
+      }
+    } else if (values.json) {
+      logOut(JSON.stringify(diffResult, null, 2));
+    } else {
+      logOut(formatAuditDiffTerminal(diffResult));
+    }
+
+    return diffResult.ok ? 0 : 1;
   }
 
   // Persistent agent memory poisoning & integrity audit command
