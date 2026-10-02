@@ -16,7 +16,7 @@ audit(modelOutput, { target: "output", schema: { type: "object", required: ["nam
 ## CLI
 
 ```
-agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation|inspect-tool|memory] [options]
+agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation|inspect-tool|memory|diff] [options]
 ```
 
 Reads `file`, or stdin when omitted or `-`.
@@ -32,6 +32,7 @@ Reads `file`, or stdin when omitted or `-`.
 - `agentguard delegation [file]`: Verify multi-agent delegation requests (`JSON`) for privilege escalation, hop-ceiling/cycle attacks, confused-deputy handoff smuggling, and HMAC-SHA256 capability token integrity.
 - `agentguard inspect-tool [file]`: Inspect a tool call JSON payload (`{ toolName, arguments }`) for nested argument injection (`TOOL001`), session capability-tier policy (`TOOL002`), sensitive filesystem/credential paths (`TOOL003`), and batch/pagination/wildcard fan-out bounds (`TOOL004`).
 - `agentguard memory [file]`: Audit persistent agent memory entries (`JSON`) for behavioral override poisoning (`MEM001`), secret/PII leakage (`MEM002`), cross-tenant/tier escalation (`MEM003`), quota/TTL abuse (`MEM004`), and protected-key or HMAC-SHA256 integrity (`MEM005`).
+- `agentguard diff <baseline> <target>`: Compare baseline vs target prompt/output revisions to isolate newly introduced regressions and compute security score deltas (`--json`, `--markdown`).
 
 | Option | Description |
 |---|---|
