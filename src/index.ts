@@ -53,3 +53,4 @@ export * from "./jsonSanitizer.js";
 export * from "./delegationGuard.js";
 export * from "./toolCallPolicyGuard.js";
 export * from "./memoryGuard.js";
+export * from "./approvalGate.js";
