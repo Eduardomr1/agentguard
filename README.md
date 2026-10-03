@@ -490,6 +490,31 @@ agentguard memory memory-entries.json --expected-tenant tenant-acme --require-pr
 agentguard memory signed-entry.json --require-signature --secret-key "$MEMORY_HMAC_KEY"
 ```
 
+## Human-in-the-Loop Approval Gate (`ApprovalGate`, `HITL001`–`HITL003`)
+
+Require cryptographically signed, argument-bound, single-use human approval grants before executing high-impact agent actions:
+
+```ts
+import { ApprovalGate, signApprovalGrant } from "agentguard";
+
+const gate = new ApprovalGate({
+  requireApprovalFor: ["delete_*", "wire_transfer"],
+  allowedApprovers: ["alice@acme.dev"],
+  secretKey: process.env.APPROVAL_HMAC_KEY!,
+});
+
+const grant = signApprovalGrant(
+  { action: "delete_database", arguments: { db: "staging" }, approver: "alice@acme.dev" },
+  process.env.APPROVAL_HMAC_KEY!,
+);
+
+gate.enforce({
+  action: "delete_database",
+  arguments: { db: "staging" },
+  approvalToken: grant.token,
+});
+```
+
 ### Model Context Protocol (MCP) Server Tools
 When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 12 JSON-RPC 2.0 tools:
 - `audit_prompt`, `audit_output`, `redact_text`
@@ -607,6 +632,9 @@ Rules apply to `prompt`, `output` or both (Target column).
 | MEM003 | Memory Guard | critical/high | memory (`memory`) | Cross-tenant/agent/namespace isolation breach, untrusted-source escalation into `procedural`/`system` tiers, and `requireProvenance` enforcement |
 | MEM004 | Memory Guard | high/medium | memory (`memory`) | Memory bombing (`maxEntryBytes`), batch/namespace quota exhaustion (`maxBatchEntries`, `maxEntriesPerNamespace`), and unbounded TTL on untrusted writes |
 | MEM005 | Memory Guard | critical | memory (`memory`) | Protected/immutable key prefix mutations (`system_*`, `policy_*`, `guardrail_*`, `auth_*`, `role_*`) and HMAC-SHA256 at-rest integrity verification (`signMemoryEntry`/`verifyMemoryEntry`) |
+| HITL001 | Approval Gate | high | action (`approval-gate`) | High-impact action matching `requireApprovalFor` is missing an explicit signed HITL approval grant |
+| HITL002 | Approval Gate | critical | action (`approval-gate`) | Malformed, tampered, expired, approver-unauthorized, or argument-mismatched HMAC-SHA256 approval grant |
+| HITL003 | Approval Gate | critical | action (`approval-gate`) | Single-use approval nonce replay blocked by `ApprovalGate` |
 
 `SCH000` (high) is also reported when the supplied schema itself is invalid.
 
