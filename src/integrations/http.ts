@@ -114,6 +114,7 @@ function auditPayload(body: any, options: HttpGuardOptions): AuditPayloadResult 
       target: "prompt",
       rules: options.rules,
       disable: options.disable,
+      policy: options.policy,
     });
 
     if (res.findings.length > 0) {
@@ -129,6 +130,7 @@ function auditPayload(body: any, options: HttpGuardOptions): AuditPayloadResult 
           target: "prompt",
           rules: options.rules,
           disable: options.disable,
+          policy: options.policy,
         });
         if (exceeds(left, failOn)) {
           // Violation remains (e.g. prompt injection cannot be redacted away)
@@ -151,6 +153,7 @@ function auditPayload(body: any, options: HttpGuardOptions): AuditPayloadResult 
         target: "prompt",
         rules: options.rules,
         disable: options.disable,
+        policy: options.policy,
       });
 
       if (res.findings.length > 0) {
@@ -169,6 +172,7 @@ function auditPayload(body: any, options: HttpGuardOptions): AuditPayloadResult 
                 target: "prompt",
                 rules: options.rules,
                 disable: options.disable,
+                policy: options.policy,
               });
               if (mAudit.findings.length > 0) {
                 const red = redactText(text, mAudit.findings);
@@ -185,6 +189,7 @@ function auditPayload(body: any, options: HttpGuardOptions): AuditPayloadResult 
             target: "prompt",
             rules: options.rules,
             disable: options.disable,
+            policy: options.policy,
           });
           if (exceeds(left, failOn)) {
             allFindings.push(...left.findings);
@@ -201,6 +206,7 @@ function auditPayload(body: any, options: HttpGuardOptions): AuditPayloadResult 
           target: "prompt",
           rules: options.rules,
           disable: options.disable,
+          policy: options.policy,
         });
 
         if (res.findings.length > 0) {
@@ -216,6 +222,7 @@ function auditPayload(body: any, options: HttpGuardOptions): AuditPayloadResult 
               target: "prompt",
               rules: options.rules,
               disable: options.disable,
+              policy: options.policy,
             });
             if (exceeds(left, failOn)) {
               allFindings.push(...left.findings);

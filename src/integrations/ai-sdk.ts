@@ -31,6 +31,7 @@ export function createAgentGuardStreamTransform(
       rules: options.rules,
       disable: options.disable,
       schema: options.schema,
+      policy: options.policy,
     });
     if (res.findings.length > 0) {
       options.onReport?.("output", res);
@@ -61,6 +62,7 @@ export function createAgentGuardStreamTransform(
         target: "output",
         rules: options.rules,
         disable: options.disable,
+        policy: options.policy,
       });
 
       if (mode === "throw" && exceeds(res, failOn)) {
@@ -97,6 +99,7 @@ export function createAgentGuardStreamTransform(
             rules: options.rules,
             disable: options.disable,
             schema: options.schema,
+            policy: options.policy,
           });
           if (exceeds(left, failOn)) {
             controller.error(new AgentGuardError("output", left.findings));
