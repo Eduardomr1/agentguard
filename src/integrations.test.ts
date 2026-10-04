@@ -374,4 +374,35 @@ describe("Vercel AI SDK / Web Streams (createAgentGuardStreamTransform)", () => 
     expect(output).toContain(AWS_KEY);
     expect(onReport).toHaveBeenCalledWith("output", expect.objectContaining({ ok: false }));
   });
+
+  it("honors policy allowlist and severityOverrides across HTTP and AI SDK stream integrations", async () => {
+    const req = new Request("https://api.example.com/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: `Demo key: ${AWS_KEY}` }),
+    });
+
+    const allowedFetch = await guardFetchRequest(req, {
+      policy: { allowlist: { values: [AWS_KEY] } },
+    });
+    expect(allowedFetch.ok).toBe(true);
+
+    const elevatedReq = new Request("https://api.example.com/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: "Contact me at user@example.com" }),
+    });
+    const blockedFetch = await guardFetchRequest(elevatedReq, {
+      failOn: "high",
+      policy: { severityOverrides: { PII001: "high" } },
+    });
+    expect(blockedFetch.ok).toBe(false);
+
+    const streamInput = createTokenReadableStream([`Allowed placeholder ${AWS_KEY}`]);
+    const transform = createAgentGuardStreamTransform({
+      policy: { allowlist: { values: [AWS_KEY] } },
+    });
+    const streamOut = await collectStream(streamInput.pipeThrough(transform));
+    expect(streamOut).toContain(AWS_KEY);
+  });
 });
