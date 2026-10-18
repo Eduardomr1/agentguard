@@ -4,7 +4,8 @@ export type {
   RedactSensitiveOptions,
   RedactSensitiveResult,
 } from "./redact.js";
-export { toSarif } from "./sarif.js";
+export { toSarif, toSarifReport } from "./sarif.js";
+export type { SarifInputEntry, ToSarifOptions } from "./sarif.js";
 export { buildCustomRules, extractPolicyFromConfig, loadConfig } from "./config.js";
 export type { AgentGuardConfig, CustomRuleConfig } from "./config.js";
 export * from "./policy.js";
