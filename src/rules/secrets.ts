@@ -212,4 +212,25 @@ export const secretRules: Rule[] = [
     "Azure Storage AccountKey or SendGrid API key",
     /(?:\bAccountKey=[A-Za-z0-9+/]{40,}={0,2}|\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b)/,
   ),
+  secret(
+    "SEC015",
+    "GitLab personal, pipeline trigger or runner access token",
+    /\b(?:glpat|glcbt|glagent)-[0-9a-zA-Z_\-]{20,}\b/,
+  ),
+  secret(
+    "SEC016",
+    "Cloudflare API token or Global API key",
+    /\b(?:CLOUDFLARE_(?:API_)?(?:KEY|TOKEN)\s*[:=]\s*["']?[a-zA-Z0-9_-]{40}["']?|cf-[a-zA-Z0-9_-]{32,})\b/i,
+    "high",
+  ),
+  secret(
+    "SEC017",
+    "Twilio Account SID or API Secret Key",
+    /\b(?:AC[a-f0-9]{32}|SK[a-f0-9]{32})\b/,
+  ),
+  secret(
+    "SEC018",
+    "Supabase personal access token or service role secret",
+    /(?:\bsbp_[a-f0-9]{40}\b|\bsupabase[_-]service[_-]role[_-]key\s*[:=]\s*["'][^"'\s]+["'])/i,
+  ),
 ];
