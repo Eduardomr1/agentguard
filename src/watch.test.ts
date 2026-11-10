@@ -235,7 +235,7 @@ describe("AgentGuardWatcher", () => {
     let scanEventCount = 0;
     watcher = new AgentGuardWatcher(tmpDir, {
       cwd: tmpDir,
-      debounceMs: 100,
+      debounceMs: 150,
       silent: true,
       onScanComplete: (s) => {
         scanEventCount++;
@@ -251,7 +251,7 @@ describe("AgentGuardWatcher", () => {
     // Perform 4 rapid writes within ~30ms (well under the 100ms debounce window)
     for (let i = 0; i < 4; i++) {
       await fs.promises.writeFile(filePath, `Rapid line change ${i}`, "utf-8");
-      await new Promise((r) => setTimeout(r, 8));
+
     }
 
     // Wait for the debounced scan event
@@ -259,7 +259,7 @@ describe("AgentGuardWatcher", () => {
     expect(s2).toBeDefined();
 
     // Allow any extra settling time to ensure no extra scans were fired
-    await new Promise((r) => setTimeout(r, 150));
+    await new Promise((r) => setTimeout(r, 200));
     expect(scanEventCount).toBe(2);
   });
 

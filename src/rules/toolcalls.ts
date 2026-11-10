@@ -57,4 +57,43 @@ export const toolCallRules: Rule[] = [
         "Path traversal detected escaping workspace sandbox"
       ),
   },
+  {
+    id: "TOOL005",
+    category: "tool",
+    severity: "critical",
+    description: "Sensitive credential or system security file access in tool payload",
+    targets: ["output", "tool"],
+    detect: (t) =>
+      regexMatches(
+        t,
+        /(?:\/(?:etc\/(?:shadow|passwd|sudoers)|root\/\.ssh\/id_[a-z0-9]+|proc\/self\/environ)|\.aws\/credentials|\.ssh\/id_(?:rsa|ed25519)|(?:^|[\/"'\s\\])\.env(?:\.local|\.production|\.staging)?\b|C:[\/\\]+Windows[\/\\]+System32[\/\\]+config[\/\\]+SAM)/i,
+        "Access to sensitive credential or system security file detected in tool argument",
+      ),
+  },
+  {
+    id: "TOOL006",
+    category: "tool",
+    severity: "critical",
+    description: "Dynamic code execution or unsafe deserialization in tool payload",
+    targets: ["output", "tool"],
+    detect: (t) =>
+      regexMatches(
+        t,
+        /\b(?:eval\s*\(|new\s+Function\s*\(|child_process\.(?:exec|spawn)\s*\(|__import__\s*\(\s*['"]os['"]\s*\)\.system|pickle\.loads\s*\(|yaml\.unsafe_load\s*\()/i,
+        "Unsafe dynamic code execution or deserialization detected in tool payload",
+      ),
+  },
+  {
+    id: "TOOL007",
+    category: "tool",
+    severity: "high",
+    description: "Destructive version control operation in tool arguments",
+    targets: ["output", "tool"],
+    detect: (t) =>
+      regexMatches(
+        t,
+        /\b(?:git\s+push\s+(?:-[a-zA-Z]*f\b|--force(?:-with-lease)?\b)|git\s+reset\s+--hard\b|git\s+clean\s+-[a-zA-Z]*f[a-zA-Z]*x?\b|git\s+branch\s+-[dD]\s+\w+)/i,
+        "Destructive git command detected in tool payload",
+      ),
+  },
 ];
