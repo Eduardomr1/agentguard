@@ -24,6 +24,9 @@ export {
   validateMexicanCurp,
   validateSpanishId,
   validateBrazilianCpf,
+  validateFrenchNir,
+  validateUkNino,
+  validateAbaRouting,
 } from "./rules/pii.js";
 export * from "./types.js";
 export * from "./guard.js";

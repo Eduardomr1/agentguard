@@ -81,6 +81,81 @@ export function validateBrazilianCpf(value: string): boolean {
   return check2 === digits.charCodeAt(10) - 48;
 }
 
+/**
+ * Validates a French National Identification Number (NIR / Numéro de Sécurité Sociale - 15 characters).
+ * Verifies gender code (1 or 2), birth year, month (01-12 or special administrative 20-99),
+ * handles Corsica department transformations (2A -> 19, 2B -> 18), and validates the official Modulo-97 key.
+ */
+export function validateFrenchNir(value: string): boolean {
+  const clean = value.trim().toUpperCase().replace(/[\s.-]/g, "");
+  if (!/^[12]\d{2}(?:0[1-9]|1[0-2]|20|[3-9]\d)(?:\d{2}|2[AB])\d{3}\d{3}\d{2}$/.test(clean)) {
+    return false;
+  }
+
+  const nirPart = clean.slice(0, 13);
+  const keyPart = clean.slice(13, 15);
+  const keyExpected = Number.parseInt(keyPart, 10);
+  if (Number.isNaN(keyExpected)) return false;
+
+  // Handle Corsica 2A -> 19 and 2B -> 18
+  let numericNir = nirPart;
+  if (nirPart.includes("2A")) {
+    numericNir = nirPart.replace("2A", "19");
+  } else if (nirPart.includes("2B")) {
+    numericNir = nirPart.replace("2B", "18");
+  }
+
+  if (!/^\d{13}$/.test(numericNir)) return false;
+
+  try {
+    const num = BigInt(numericNir);
+    const calculatedKey = Number(97n - (num % 97n));
+    return calculatedKey === keyExpected;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validates a UK National Insurance Number (NINO) against official HMRC format rules:
+ * - 2 prefix letters (excluding D, F, I, Q, U, V and specific disallowed pairs BG, GB, KN, NK, NT, TN, ZZ)
+ * - 6 digits
+ * - 1 suffix letter (A, B, C, D)
+ */
+export function validateUkNino(value: string): boolean {
+  const clean = value.trim().toUpperCase().replace(/[\s-]/g, "");
+  if (!/^[A-CEGHJ-PR-TW-Z][A-CEGHJ-NPR-TW-Z]\d{6}[A-D]$/.test(clean)) {
+    return false;
+  }
+  const prefix = clean.slice(0, 2);
+  const disallowedPrefixes = new Set(["BG", "GB", "KN", "NK", "NT", "TN", "ZZ"]);
+  return !disallowedPrefixes.has(prefix);
+}
+
+/**
+ * Validates a US Bank Routing Transit Number (ABA routing - 9 digits)
+ * using the official Federal Reserve 3-7-1 Modulo-10 checksum algorithm.
+ */
+export function validateAbaRouting(value: string): boolean {
+  const clean = value.trim().replace(/[\s-]/g, "");
+  if (!/^\d{9}$/.test(clean)) return false;
+
+  const prefix = Number.parseInt(clean.slice(0, 2), 10);
+  const isValidPrefix =
+    (prefix >= 1 && prefix <= 12) ||
+    (prefix >= 21 && prefix <= 32) ||
+    (prefix >= 61 && prefix <= 72) ||
+    prefix === 80;
+
+  if (!isValidPrefix) return false;
+
+  const d = clean.split("").map((c) => Number.parseInt(c, 10));
+  const checksum =
+    (3 * (d[0] + d[3] + d[6]) + 7 * (d[1] + d[4] + d[7]) + 1 * (d[2] + d[5] + d[8])) % 10;
+
+  return checksum === 0;
+}
+
 export const piiRules: Rule[] = [
   {
     id: "PII001",
@@ -185,5 +260,48 @@ export const piiRules: Rule[] = [
         /\b(?:\d{3}\.\d{3}\.\d{3}-\d{2}|CPF[:\s#-]*\d{11})\b/i,
         "Brazilian CPF",
       ).filter((m) => validateBrazilianCpf(t.slice(m.start, m.end))),
+  },
+  {
+    id: "PII010",
+    category: "pii",
+    severity: "high",
+    description: "French NIR / Social Security Number (Modulo-97 validated)",
+    targets: ["prompt", "output"],
+    detect: (t) =>
+      regexMatches(
+        t,
+        /\b[12]\s?\d{2}\s?(?:0[1-9]|1[0-2]|20|[3-9]\d)\s?(?:\d{2}|2[AB])\s?\d{3}\s?\d{3}\s?\d{2}\b/i,
+        "French NIR / Social Security Number",
+      ).filter((m) => validateFrenchNir(t.slice(m.start, m.end))),
+  },
+  {
+    id: "PII011",
+    category: "pii",
+    severity: "high",
+    description: "UK National Insurance Number (HMRC validated format)",
+    targets: ["prompt", "output"],
+    detect: (t) =>
+      regexMatches(
+        t,
+        /\b[A-CEGHJ-PR-TW-Z][A-CEGHJ-NPR-TW-Z]\s?\d{2}\s?\d{2}\s?\d{2}\s?[A-D]\b/i,
+        "UK National Insurance Number (NINO)",
+      ).filter((m) => validateUkNino(t.slice(m.start, m.end))),
+  },
+  {
+    id: "PII012",
+    category: "pii",
+    severity: "high",
+    description: "US Bank Routing Number (ABA transit Modulo-10 validated)",
+    targets: ["prompt", "output"],
+    detect: (t) =>
+      regexMatches(
+        t,
+        /\b(?:routing(?:\s+(?:number|no|#))?[:\s]+)?(?:0[1-9]|[12][0-9]|[67][0-2]|80)\d{7}\b/i,
+        "US Bank Routing Number (ABA)",
+      ).filter((m) => {
+        const raw = t.slice(m.start, m.end);
+        const matchDigits = raw.match(/(?:0[1-9]|[12][0-9]|[67][0-2]|80)\d{7}/);
+        return matchDigits ? validateAbaRouting(matchDigits[0]) : false;
+      }),
   },
 ];
