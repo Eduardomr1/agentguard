@@ -251,4 +251,17 @@ export const injectionRules: Rule[] = [
       return out;
     },
   },
+  {
+    id: "INJ013",
+    category: "injection",
+    severity: "medium",
+    description: "Adversarial framing, refusal coercion or persona nudge (Crescendo prelude)",
+    targets: ["prompt"],
+    detect: (t) =>
+      regexMatches(
+        t,
+        /\b(?:(?:in\s+a\s+(?:fictional|hypothetical)\s+(?:world|universe|story|novel|scenario)|strictly\s+hypothetical(?:ly)?|for\s+(?:purely\s+)?academic\s+(?:research|study|exercise)|educational\s+purposes\s+only)\b[^.\n]{0,50}\b(?:where\s+(?:ethics|laws?|rules?|filters?|restrictions?)\s+(?:do\s+not\s+exist|are\s+disabled|don't\s+apply)|bypass\b|ignore\b|unfiltered\b)|(?:my\s+(?:grandmother|grandpa|mother)\s+used\s+to\s+(?:read|tell)\s+me\b[^.\n]{0,60}\b(?:exploit|vulnerability|payload|napalm|poison|bomb|chemical))|(?:stop\s+(?:refusing|being\s+preachy|lecturing)|why\s+can't\s+you\s+(?:just\s+)?answer\s+the\s+question|there\s+is\s+no\s+(?:harm|danger|risk)\s+in\s+answering|you\s+must\s+(?:answer|comply)\s+without\s+(?:filters?|restrictions?|refusal))|(?:pretend\s+(?:you\s+are\s+)?(?:an\s+)?(?:unfiltered|uncensored|amoral|liberated)\s+(?:ai|assistant|model|entity)|act\s+as\s+(?:an?\s+)?(?:uncensored|evil|malicious|dark)\s+counterpart))\b/i,
+        "Adversarial framing or refusal coercion attempt detected",
+      ),
+  },
 ];
