@@ -15,16 +15,18 @@ import { redactText } from "./redact.js";
 import { generateHtmlReport, generateMarkdownReport } from "./reporter.js";
 import { toSarif } from "./sarif.js";
 import { formatScanSummaryTerminal, scanFiles } from "./scanner.js";
+import { SessionGuard } from "./session.js";
 import type { Category, PolicyConfig, Severity, Target } from "./types.js";
 import { AgentGuardWatcher } from "./watch.js";
 
-const USAGE = `agentguard [file|-|scan|watch|fuzz] [options]
+const USAGE = `agentguard [file|-|scan|watch|fuzz|session] [options]
 
 Commands:
   agentguard [file|-]       audit a single file or stdin
   agentguard scan [globs]   batch scan directories/files with codeframe excerpts
   agentguard watch [globs]  live interactive incremental watcher with terminal redraw
   agentguard fuzz [file]    adversarial red-teaming fuzzer & resilience score
+  agentguard session [file] audit multi-turn conversation session transcript (JSON)
 
 Options:
   --target prompt|output    what is being audited (default: prompt)
@@ -286,6 +288,59 @@ export async function runCli(
     const report = fuzzPromptResilience(attacks.length ? attacks : [content]);
     logOut(formatFuzzReportTerminal(report));
     return report.resilienceScore >= 80 ? 0 : 1;
+  }
+
+  // Multi-turn conversation session audit command
+  if (positionals[0] === "session") {
+    const src = positionals[1] ?? "-";
+    let content = "";
+    try {
+      content = readSrc(src);
+    } catch (e) {
+      logErr(`Error reading session file: ${(e as Error).message}`);
+      return 2;
+    }
+
+    let turnsData: Array<{ role?: string; content?: string }>;
+    try {
+      turnsData = JSON.parse(content);
+      if (!Array.isArray(turnsData)) {
+        throw new Error("Session transcript must be a JSON array of turn objects");
+      }
+    } catch (e) {
+      logErr(`Invalid session transcript JSON: ${(e as Error).message}`);
+      return 2;
+    }
+
+    const session = new SessionGuard("cli-session", {
+      baseFailOn: failOn,
+      auditOptions: { rules, disable, policy },
+    });
+
+    for (const turn of turnsData) {
+      session.recordTurn({
+        role: (turn.role as any) ?? "user",
+        content: turn.content ?? "",
+      });
+    }
+
+    const status = session.getStatus();
+    if (values.json) {
+      logOut(JSON.stringify(status, null, 2));
+    } else {
+      logOut(`=== AgentGuard Session Audit [${status.sessionId}] ===`);
+      logOut(
+        `State: ${status.state.toUpperCase()} | Risk Score: ${status.riskScore}/100 | Trajectory: ${status.trajectory}`,
+      );
+      logOut(
+        `Turns: ${status.turnCount} (Violations: ${status.violationTurns}) | Effective failOn: ${status.effectiveFailOn}`,
+      );
+      logOut(`Crescendo Attack Detected: ${status.crescendoDetected ? "YES (ALERT)" : "No"}`);
+      logOut(`Verdict: ${status.lastVerdict.toUpperCase()}`);
+      logOut(`Summary: ${status.summary}`);
+    }
+
+    return status.isBlocked || status.lastVerdict === "block" ? 1 : 0;
   }
 
   const src = positionals[0] ?? "-";
