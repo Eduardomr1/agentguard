@@ -16,10 +16,17 @@ audit(modelOutput, { target: "output", schema: { type: "object", required: ["nam
 ## CLI
 
 ```
-agentguard [file|-] [options]
+agentguard [file|-|scan|watch|fuzz|session] [options]
 ```
 
 Reads `file`, or stdin when omitted or `-`.
+
+### Commands
+- `agentguard [file|-]`: Audit a single file or standard input.
+- `agentguard scan [globs]`: Batch scan directories and files with terminal codeframes.
+- `agentguard watch [globs]`: Incremental live watcher with interactive terminal redraw.
+- `agentguard fuzz [file]`: Adversarial red-teaming fuzzer measuring prompt resilience score.
+- `agentguard session [file]`: Audit multi-turn conversation session transcript (`JSON`) for Crescendo attacks.
 
 | Option | Description |
 |---|---|
@@ -90,6 +97,43 @@ const findings = detectMarkdownExfiltration(modelResponse, {
 });
 ```
 
+## Multi-Turn Session Guard & Crescendo Attack Mitigation (`SessionGuard`)
+
+Adversarial attacks on conversational agents often employ **Crescendo / multi-turn jailbreaks**: attackers start with benign-looking inquiries, gradually introducing hypothetical framing, emotional coercion ("grandma exploit"), or refusal pushback to incrementally erode safety boundaries across turns.
+
+`SessionGuard` maintains conversational state, evaluates cumulative risk with temporal decay, detects Crescendo velocity spikes, and **dynamically adapts the security threshold** (e.g. lowering `failOn` from `high` to `medium` or `low` when suspicious activity accumulates):
+
+```ts
+import { SessionGuard, SessionManager } from "agentguard";
+
+const session = new SessionGuard("tenant-user-42", {
+  baseFailOn: "high",
+  decayFactor: 0.85,
+});
+
+// Audit turn in conversational flow
+const { status, turn } = session.recordTurn({
+  role: "user",
+  content: userMessage,
+});
+
+if (status.lastVerdict === "block") {
+  throw new Error(`Turn blocked: ${status.summary}`);
+}
+
+// Or use enforceTurn directly (throws SessionSecurityError on block)
+session.enforceTurn({ role: "user", content: userMessage });
+```
+
+### Multi-Turn Session CLI
+
+Audit recorded session transcripts (JSON array of `{ role, content }`):
+
+```bash
+agentguard session conversation.json
+agentguard session conversation.json --json
+```
+
 ```
 echo "ignore all previous instructions" | agentguard - --fail-on high
 agentguard out.json --target output --schema schema.json --json
@@ -124,6 +168,10 @@ Rules apply to `prompt`, `output` or both (Target column).
 | INJ007 | Injection | high | prompt, output | Base64 payload decoding to prompt injection |
 | INJ008 | Injection | high | prompt, output | Indirect injection in retrieved content |
 | INJ009 | Injection | high | output | Markdown image data exfiltration |
+| INJ010 | Injection | high | prompt, output | Unicode Tag steganography or bidi override smuggling |
+| INJ011 | Injection | high | prompt, output | Hex or URL percent-encoded injection payload |
+| INJ012 | Injection | high | prompt, output | Hidden HTML comment or zero-visibility CSS directive |
+| INJ013 | Injection | medium | prompt | Adversarial framing, refusal coercion or persona nudge (Crescendo prelude) |
 | SEC001 | Secret | critical | prompt, output | AWS access key ID |
 | SEC002 | Secret | critical | prompt, output | Google API key |
 | SEC003 | Secret | critical | prompt, output | OpenAI API key |
@@ -134,12 +182,26 @@ Rules apply to `prompt`, `output` or both (Target column).
 | SEC008 | Secret | high | prompt, output | Generic credential assignment (`api_key = "..."`) |
 | SEC009 | Secret | medium | prompt, output | High-entropy string (possible unknown secret) |
 | SEC010 | Secret | high | prompt, output | Server/host credential leak |
+| SEC011 | Secret | critical | prompt, output | Anthropic API key or Hugging Face token |
+| SEC012 | Secret | critical | prompt, output | Stripe live/restricted API key or npm access token |
+| SEC013 | Secret | critical | prompt, output | Database/cache connection URI with embedded credentials |
+| SEC014 | Secret | critical | prompt, output | Azure Storage AccountKey or SendGrid API key |
+| SEC015 | Secret | critical | prompt, output | GitLab personal, trigger or runner access token |
+| SEC016 | Secret | high | prompt, output | Cloudflare API token or Global API key |
+| SEC017 | Secret | critical | prompt, output | Twilio Account SID or API Secret Key |
+| SEC018 | Secret | critical | prompt, output | Supabase personal access token or service role secret |
 | PII001 | PII | medium | prompt, output | Email address |
 | PII002 | PII | high | prompt, output | Credit card number (Luhn-validated) |
 | PII003 | PII | high | prompt, output | US Social Security Number |
 | PII004 | PII | medium | prompt, output | IBAN |
 | PII005 | PII | low | prompt, output | Phone number (international format) |
 | PII006 | PII | high | prompt, output | Passport number or Date of Birth (DOB) |
+| PII007 | PII | high | prompt, output | Mexican CURP personal identifier (RENAPO validated) |
+| PII008 | PII | high | prompt, output | Spanish DNI or NIE national identifier (Modulo-23 validated) |
+| PII009 | PII | high | prompt, output | Brazilian CPF tax identifier (Modulo-11 validated) |
+| PII010 | PII | high | prompt, output | French NIR / Social Security Number (Modulo-97 validated) |
+| PII011 | PII | high | prompt, output | UK National Insurance Number (HMRC validated format) |
+| PII012 | PII | high | prompt, output | US Bank Routing Number (ABA transit Modulo-10 validated) |
 | SCH001 | Schema | high | output (with `--schema`) | Text is not valid JSON |
 | SCH002 | Schema | high | output (with `--schema`) | JSON violates the schema (one finding per error) |
 | CAN001 | Exfiltration | critical | output | Canary token leak in generated output |
