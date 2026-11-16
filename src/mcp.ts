@@ -1,6 +1,8 @@
 import * as readline from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { audit, exceeds } from "./engine.js";
+import { auditToolCall } from "./guard.js";
+import { auditRagBatch } from "./ragGuard.js";
 import { redactText } from "./redact.js";
 import type { Finding, Severity } from "./types.js";
 
@@ -100,6 +102,73 @@ export const MCP_TOOLS = [
         },
       },
       required: ["text"],
+    },
+  },
+  {
+    name: "audit_tool_call",
+    description:
+      "Audit an agent tool/function call and its arguments for shell injection, SSRF, SQL destruction, path traversal, or unsafe deserialization",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: {
+          type: "string",
+          description: "Tool or function name being invoked",
+        },
+        arguments: {
+          type: ["string", "object"],
+          description: "Serialized JSON or argument object passed to the tool",
+        },
+        failOn: {
+          type: "string",
+          enum: ["low", "medium", "high", "critical"],
+          description: "Minimum severity to treat as blocking violation (default: high)",
+        },
+        disable: {
+          type: "array",
+          items: { type: "string" },
+          description: "Rule IDs to skip during audit",
+        },
+      },
+      required: ["name", "arguments"],
+    },
+  },
+  {
+    name: "audit_rag_chunks",
+    description:
+      "Audit retrieved RAG document chunks for indirect prompt injection, stealth HTML/CSS smuggling, role-boundary spoofing, and secret leaks",
+    inputSchema: {
+      type: "object",
+      properties: {
+        chunks: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              content: { type: "string" },
+              source: { type: "string" },
+              trustLevel: {
+                type: "string",
+                enum: ["untrusted", "external", "verified"],
+              },
+            },
+            required: ["id", "content"],
+          },
+          description: "Retrieved document chunks to inspect before LLM prompt assembly",
+        },
+        failOn: {
+          type: "string",
+          enum: ["low", "medium", "high", "critical"],
+          description: "Minimum severity to quarantine chunk (default: high)",
+        },
+        allowedExfiltrationHosts: {
+          type: "array",
+          items: { type: "string" },
+          description: "Allowlisted image/markdown hostnames for external links",
+        },
+      },
+      required: ["chunks"],
     },
   },
 ];
@@ -258,14 +327,66 @@ export class AgentGuardMcpServer {
         ? params.arguments
         : params;
 
+    const disable = Array.isArray(args.disable) ? args.disable : undefined;
+
+    if (name === "audit_tool_call") {
+      if (typeof args.name !== "string" || args.arguments === undefined) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: "Tool arguments 'name' (string) and 'arguments' are required for audit_tool_call",
+        };
+      }
+      const failOn: Severity = args.failOn ?? "high";
+      const auditRes = auditToolCall(
+        { name: args.name, arguments: args.arguments },
+        { disable, failOn },
+      );
+      const isBlocked = exceeds(auditRes, failOn);
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              toolName: args.name,
+              ...auditRes,
+              failOn,
+              exceeds: isBlocked,
+              passed: !isBlocked,
+            }),
+          },
+        ],
+      };
+    }
+
+    if (name === "audit_rag_chunks") {
+      if (!Array.isArray(args.chunks)) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: "Tool argument 'chunks' must be an array for audit_rag_chunks",
+        };
+      }
+      const report = auditRagBatch(args.chunks, {
+        failOn: args.failOn,
+        allowedExfiltrationHosts: Array.isArray(args.allowedExfiltrationHosts)
+          ? args.allowedExfiltrationHosts
+          : undefined,
+      });
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(report),
+          },
+        ],
+      };
+    }
+
     if (typeof args.text !== "string") {
       throw {
         code: JSON_RPC_ERRORS.INVALID_PARAMS,
         message: "Tool argument 'text' must be a string",
       };
     }
-
-    const disable = Array.isArray(args.disable) ? args.disable : undefined;
 
     switch (name) {
       case "audit_prompt": {
