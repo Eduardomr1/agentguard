@@ -16,10 +16,11 @@ import { generateHtmlReport, generateMarkdownReport } from "./reporter.js";
 import { toSarif } from "./sarif.js";
 import { formatScanSummaryTerminal, scanFiles } from "./scanner.js";
 import { SessionGuard } from "./session.js";
+import { auditRagBatch } from "./ragGuard.js";
 import type { Category, PolicyConfig, Severity, Target } from "./types.js";
 import { AgentGuardWatcher } from "./watch.js";
 
-const USAGE = `agentguard [file|-|scan|watch|fuzz|session] [options]
+const USAGE = `agentguard [file|-|scan|watch|fuzz|session|rag] [options]
 
 Commands:
   agentguard [file|-]       audit a single file or stdin
@@ -27,6 +28,7 @@ Commands:
   agentguard watch [globs]  live interactive incremental watcher with terminal redraw
   agentguard fuzz [file]    adversarial red-teaming fuzzer & resilience score
   agentguard session [file] audit multi-turn conversation session transcript (JSON)
+  agentguard rag [file]     audit retrieved RAG chunks (JSON) for indirect injection & leaks
 
 Options:
   --target prompt|output    what is being audited (default: prompt)
@@ -341,6 +343,60 @@ export async function runCli(
     }
 
     return status.isBlocked || status.lastVerdict === "block" ? 1 : 0;
+  }
+
+  // Retrieved RAG context security audit command
+  if (positionals[0] === "rag") {
+    const src = positionals[1] ?? "-";
+    let content = "";
+    try {
+      content = readSrc(src);
+    } catch (e) {
+      logErr(`Error reading RAG chunks file: ${(e as Error).message}`);
+      return 2;
+    }
+
+    let rawParsed: unknown;
+    try {
+      rawParsed = JSON.parse(content);
+    } catch (e) {
+      logErr(`Invalid RAG chunks JSON: ${(e as Error).message}`);
+      return 2;
+    }
+
+    const chunks = Array.isArray(rawParsed)
+      ? rawParsed
+      : rawParsed &&
+          typeof rawParsed === "object" &&
+          Array.isArray((rawParsed as { chunks?: unknown }).chunks)
+        ? (rawParsed as { chunks: unknown[] }).chunks
+        : null;
+
+    if (!chunks) {
+      logErr("RAG input must be a JSON array of chunks or an object with a 'chunks' array");
+      return 2;
+    }
+
+    const report = auditRagBatch(chunks as any[], {
+      failOn,
+      auditOptions: { rules, disable, policy },
+    });
+
+    if (values.json) {
+      logOut(JSON.stringify(report, null, 2));
+    } else {
+      logOut("=== AgentGuard RAG Context Audit ===");
+      logOut(
+        `Total Chunks: ${report.totalChunks} | Allowed: ${report.allowedCount} | Sanitized: ${report.sanitizedCount} | Quarantined: ${report.quarantinedCount}`,
+      );
+      for (const item of report.results) {
+        if (item.action !== "allow") {
+          logOut(`- [${item.action.toUpperCase()}] ${item.id} (${item.source}): ${item.reasons.join("; ")}`);
+        }
+      }
+    }
+
+    return report.ok ? 0 : 1;
   }
 
   const src = positionals[0] ?? "-";
