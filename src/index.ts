@@ -43,3 +43,4 @@ export * from "./fuzzer.js";
 export * from "./pseudonymize.js";
 export * from "./watch.js";
 export * from "./session.js";
+export * from "./ragGuard.js";
