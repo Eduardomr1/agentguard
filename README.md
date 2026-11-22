@@ -213,13 +213,64 @@ agentguard supply-chain mcp-config.json --write-lockfile tools.lock.json
 agentguard supply-chain mcp-config.json --lockfile tools.lock.json --ban-capability shell_exec,code_eval --json
 ```
 
+## Agentic Execution Loop & Token-Budget Guard (`ExecutionLoopGuard`)
+
+Defend agent runtimes against **OWASP LLM10 Unbounded Consumption / Runaway Tool Loops** by enforcing recursion depth limits, tool invocation/token/cost budgets, canonical duplicate-call caps, ping-pong cycle detection, and sliding-window rate burst controls:
+
+```ts
+import {
+  ExecutionLoopGuard,
+  LoopGuardError,
+  analyzeExecutionTrace,
+} from "agentguard";
+
+// Stateful circuit-breaker guard for live agent loops
+const loopGuard = new ExecutionLoopGuard({
+  maxDepth: 6,
+  maxToolCalls: 25,
+  maxTokens: 100_000,
+  maxCostUsd: 1.0,
+  maxIdenticalCalls: 3,
+  maxCycleRepeats: 2,
+  burstWindowMs: 10_000,
+  maxCallsInWindow: 10,
+});
+
+// Optional dry-run preview before invoking a tool
+const preview = loopGuard.checkStep({
+  toolName: "search_docs",
+  arguments: { query: "oauth2", limit: 10 },
+  depth: 1,
+});
+if (preview.action === "halt") {
+  throw new LoopGuardError(preview);
+}
+
+// Or record & enforce directly (throws LoopGuardError on halt)
+const verdict = loopGuard.enforceStep({
+  toolName: "search_docs",
+  arguments: { limit: 10, query: "oauth2" }, // canonical sorted-keys matching
+  depth: 1,
+  tokens: 850,
+  costUsd: 0.004,
+});
+console.log(verdict.budget.tokensRemaining, verdict.budget.costUsdRemaining);
+
+// Stateless trace analysis for offline logs or policy gates
+const traceReport = analyzeExecutionTrace(recordedSteps, { maxToolCalls: 15 });
+if (traceReport.halted) {
+  console.error(traceReport.violations);
+}
+```
+
 ### Model Context Protocol (MCP) Server Tools
-When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 7 JSON-RPC 2.0 tools:
+When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 8 JSON-RPC 2.0 tools:
 - `audit_prompt`, `audit_output`, `redact_text`
 - `audit_tool_call` — pre-execution safety validation of tool arguments (`TOOL001`–`TOOL007`)
 - `audit_rag_chunks` — batch RAG retrieval quarantine & hardened XML context assembly
 - `audit_supply_chain` — MCP server config & tool manifest auditing (`SUP001`–`SUP006`)
 - `verify_manifest_pin` — deterministic SHA-256 lockfile generation and rug-pull drift verification
+- `check_execution_budget` — OWASP LLM10 execution trace guard for recursion depth, tool/token/cost budgets, duplicate calls, ping-pong cycles, and rate bursts (`LOOP001`–`LOOP005`)
 
 ```
 echo "ignore all previous instructions" | agentguard - --fail-on high
@@ -302,6 +353,11 @@ Rules apply to `prompt`, `output` or both (Target column).
 | SUP004 | Supply Chain | critical/high/medium | server (`supply-chain`) | Unpinned `npx`/`uvx`/`bunx`/`pnpx` runners, inline/dangerous shell commands, plaintext remote HTTP or SSRF metadata URLs, hardcoded secrets in `env`/`headers`/`args`, excessive privilege flags, or root/home mounts |
 | SUP005 | Supply Chain | critical/high/medium/low | lockfile (`supply-chain`) | Cryptographic SHA-256 manifest pin drift & rug-pull detection (`description_mutated`, `schema_mutated`, `both_mutated`, `annotations_mutated`, `added`, `removed`) |
 | SUP006 | Supply Chain | high | policy (`supply-chain`) | Least-privilege violations: deceptive `readOnlyHint=true` on mutating/exec tools, toxic capability combinations (`credential_access` + egress), and `bannedCapabilities` enforcement |
+| LOOP001 | Execution Loop | critical/high/medium | execution (`loop-guard`) | Recursion / call-stack depth approaching or exceeding `maxDepth` |
+| LOOP002 | Execution Loop | critical/high/medium | execution (`loop-guard`) | Tool invocation count (`maxToolCalls`), cumulative tokens (`maxTokens`), or cost cap (`maxCostUsd`) warning or exhaustion |
+| LOOP003 | Execution Loop | critical/high/medium | execution (`loop-guard`) | Duplicate identical tool calls (same tool name + canonical sorted-keys JSON arguments repeated `>= maxIdenticalCalls`) |
+| LOOP004 | Execution Loop | high/medium | execution (`loop-guard`) | Ping-pong / oscillating 2-step or 3-step call cycles (`A -> B -> A -> B` or `A -> B -> C -> A -> B -> C`) |
+| LOOP005 | Execution Loop | critical/high/medium | execution (`loop-guard`) | Sliding-window rate burst exceeding `maxCallsInWindow` within `burstWindowMs` |
 
 `SCH000` (high) is also reported when the supplied schema itself is invalid.
 
