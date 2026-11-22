@@ -17,45 +17,55 @@ import { toSarif } from "./sarif.js";
 import { formatScanSummaryTerminal, scanFiles } from "./scanner.js";
 import { SessionGuard } from "./session.js";
 import { auditRagBatch } from "./ragGuard.js";
+import { ALL_TOOL_CAPABILITIES, auditSupplyChain } from "./supplyChainGuard.js";
+import type { ToolManifestLockfile } from "./manifestPinning.js";
+import type { SupplyChainAuditInput, ToolCapability } from "./supplyChainGuard.js";
 import type { Category, PolicyConfig, Severity, Target } from "./types.js";
 import { AgentGuardWatcher } from "./watch.js";
 
-const USAGE = `agentguard [file|-|scan|watch|fuzz|session|rag] [options]
+const USAGE = `agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain] [options]
 
 Commands:
-  agentguard [file|-]       audit a single file or stdin
-  agentguard scan [globs]   batch scan directories/files with codeframe excerpts
-  agentguard watch [globs]  live interactive incremental watcher with terminal redraw
-  agentguard fuzz [file]    adversarial red-teaming fuzzer & resilience score
-  agentguard session [file] audit multi-turn conversation session transcript (JSON)
-  agentguard rag [file]     audit retrieved RAG chunks (JSON) for indirect injection & leaks
+  agentguard [file|-]            audit a single file or stdin
+  agentguard scan [globs]        batch scan directories/files with codeframe excerpts
+  agentguard watch [globs]       live interactive incremental watcher with terminal redraw
+  agentguard fuzz [file]         adversarial red-teaming fuzzer & resilience score
+  agentguard session [file]      audit multi-turn conversation session transcript (JSON)
+  agentguard rag [file]          audit retrieved RAG chunks (JSON) for indirect injection & leaks
+  agentguard supply-chain [file] audit MCP servers & tool manifests (JSON) for poisoning & rug-pull
 
 Options:
-  --target prompt|output    what is being audited (default: prompt)
-  --schema <file.json>      validate text as JSON against this schema
-  --config <file.json>      config with disable/failOn/policy/custom rules
-  --fail-on <severity>      low|medium|high|critical (default: low)
-  --min-severity <severity> retain only findings at or above severity
-  --category <cat,...>      restrict audit to categories (injection,secret,pii,schema)
-  --allow-pattern <regex>   allowlist regex pattern (repeatable)
-  --allow-value <literal>   allowlist exact literal value (repeatable)
-  --inline-suppressions     honor inline agentguard-ignore comments in trusted files
-  --max-findings <n>        fail quality gate when total findings exceed n
-  --min-score <0-100>       fail quality gate when security score is below threshold
-  --disable <ruleId,...>    skip rules
-  --normalize               enable homoglyph & leetspeak deobfuscation
-  --structured <format>     parse structured prompt (markdown|chat-json)
-  --html <out.html>         generate standalone interactive HTML audit report
-  --markdown <out.md>       generate executive Markdown audit summary
-  --json | --sarif          machine-readable output
-  --redact                  stream input with secrets/PII masked as [REDACTED:<id>]
-  --pseudonymize <mode>     anonymize input preserving structure (redact|hash|synthetic)
-  --mcp                     launch Model Context Protocol (MCP) server over stdio
+  --target prompt|output         what is being audited (default: prompt)
+  --schema <file.json>           validate text as JSON against this schema
+  --config <file.json>           config with disable/failOn/policy/custom rules
+  --fail-on <severity>           low|medium|high|critical (default: low; high for supply-chain)
+  --min-severity <severity>      retain only findings at or above severity
+  --category <cat,...>           restrict audit to categories (injection,secret,pii,schema,supply-chain)
+  --allow-pattern <regex>        allowlist regex pattern (repeatable)
+  --allow-value <literal>        allowlist exact literal value (repeatable)
+  --inline-suppressions          honor inline agentguard-ignore comments in trusted files
+  --max-findings <n>             fail quality gate when total findings exceed n
+  --min-score <0-100>            fail quality gate when security score is below threshold
+  --disable <ruleId,...>         skip rules
+  --normalize                    enable homoglyph & leetspeak deobfuscation
+  --structured <format>          parse structured prompt (markdown|chat-json)
+  --html <out.html>              generate standalone interactive HTML audit report
+  --markdown <out.md>            generate executive Markdown audit summary
+  --json | --sarif               machine-readable output
+  --redact                       stream input with secrets/PII masked as [REDACTED:<id>]
+  --pseudonymize <mode>          anonymize input preserving structure (redact|hash|synthetic)
+  --lockfile <pin.json>          verify tool manifest against pinned SHA-256 lockfile
+  --write-lockfile <out.json>    save generated SHA-256 tool manifest lockfile
+  --ban-capability <cap,...>     forbid capabilities during supply-chain audit
+  --trusted-server <name>        exempt trusted MCP server from non-critical advisories (repeatable)
+  --allow-unpinned-runners       allow unpinned npx/uvx/bunx/pnpx runners in supply-chain audit
+  --mcp                          launch Model Context Protocol (MCP) server over stdio
 
 Exit codes: 0 clean, 1 findings/gate failure, 2 usage error`;
 
 const SEVERITIES: readonly Severity[] = ["low", "medium", "high", "critical"];
-const VALID_CATEGORIES = new Set<string>(["injection", "secret", "pii", "schema"]);
+const VALID_CATEGORIES = new Set<string>(["injection", "secret", "pii", "schema", "supply-chain"]);
+const VALID_CAPABILITIES = new Set<string>(ALL_TOOL_CAPABILITIES);
 
 export interface CliIo {
   stdout: (text: string) => void;
@@ -103,6 +113,11 @@ export async function runCli(
         sarif: { type: "boolean", default: false },
         redact: { type: "boolean", default: false },
         pseudonymize: { type: "string" },
+        lockfile: { type: "string" },
+        "write-lockfile": { type: "string" },
+        "ban-capability": { type: "string" },
+        "trusted-server": { type: "string", multiple: true },
+        "allow-unpinned-runners": { type: "boolean", default: false },
         mcp: { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
@@ -393,6 +408,136 @@ export async function runCli(
         if (item.action !== "allow") {
           logOut(`- [${item.action.toUpperCase()}] ${item.id} (${item.source}): ${item.reasons.join("; ")}`);
         }
+      }
+    }
+
+    return report.ok ? 0 : 1;
+  }
+
+  // MCP & Agent tool supply-chain security audit command
+  if (positionals[0] === "supply-chain") {
+    const src = positionals[1] ?? "-";
+    let content = "";
+    try {
+      content = readSrc(src);
+    } catch (e) {
+      logErr(`Error reading supply-chain manifest: ${(e as Error).message}`);
+      return 2;
+    }
+
+    let rawParsed: unknown;
+    try {
+      rawParsed = JSON.parse(content);
+    } catch (e) {
+      logErr(`Invalid supply-chain JSON: ${(e as Error).message}`);
+      return 2;
+    }
+
+    let supplyInput: SupplyChainAuditInput | null = null;
+    if (Array.isArray(rawParsed)) {
+      supplyInput = { tools: rawParsed as any[] };
+    } else if (rawParsed && typeof rawParsed === "object") {
+      const obj = rawParsed as Record<string, unknown>;
+      const hasTools = Array.isArray(obj.tools);
+      const hasMcpServers =
+        obj.mcpServers !== undefined &&
+        typeof obj.mcpServers === "object" &&
+        !Array.isArray(obj.mcpServers);
+      const hasServers =
+        Array.isArray(obj.servers) ||
+        (obj.servers !== undefined && typeof obj.servers === "object");
+
+      if (hasTools || hasMcpServers || hasServers) {
+        supplyInput = {
+          tools: hasTools ? (obj.tools as any[]) : undefined,
+          mcpServers: hasMcpServers ? (obj.mcpServers as any) : undefined,
+          servers: hasServers ? (obj.servers as any) : undefined,
+          lockfile:
+            obj.lockfile && typeof obj.lockfile === "object"
+              ? (obj.lockfile as ToolManifestLockfile)
+              : undefined,
+        };
+      }
+    }
+
+    if (!supplyInput) {
+      logErr(
+        "Supply-chain input must be a JSON array of tools or an object containing 'tools', 'mcpServers', or 'servers'",
+      );
+      return 2;
+    }
+
+    let bannedCapabilities: ToolCapability[] | undefined;
+    if (values["ban-capability"] !== undefined) {
+      const rawCaps = values["ban-capability"]
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (rawCaps.length === 0 || rawCaps.some((c) => !VALID_CAPABILITIES.has(c))) {
+        logErr(`Invalid --ban-capability '${values["ban-capability"]}'.`);
+        return 2;
+      }
+      bannedCapabilities = rawCaps as ToolCapability[];
+    }
+
+    let baselineLockfile: ToolManifestLockfile | undefined = supplyInput.lockfile;
+    if (values.lockfile) {
+      try {
+        const parsedLock = JSON.parse(readSrc(values.lockfile)) as ToolManifestLockfile;
+        if (!parsedLock || typeof parsedLock !== "object" || !parsedLock.tools || typeof parsedLock.tools !== "object") {
+          throw new Error("Lockfile JSON must contain a 'tools' map");
+        }
+        baselineLockfile = parsedLock;
+      } catch (e) {
+        logErr(`Invalid --lockfile '${values.lockfile}': ${(e as Error).message}`);
+        return 2;
+      }
+    }
+
+    const supplyFailOn = (values["fail-on"] ?? cfg.failOn ?? "high") as Severity;
+    const report = auditSupplyChain(supplyInput, {
+      failOn: supplyFailOn,
+      baselineLockfile,
+      trustedServers: values["trusted-server"],
+      bannedCapabilities,
+      allowUnpinnedRunners: values["allow-unpinned-runners"],
+      auditOptions: { rules, disable, policy },
+    });
+
+    if (values["write-lockfile"]) {
+      try {
+        writeFileSync(
+          values["write-lockfile"],
+          JSON.stringify(report.generatedLockfile, null, 2) + "\n",
+          "utf8",
+        );
+      } catch (e) {
+        logErr(`Error writing lockfile '${values["write-lockfile"]}': ${(e as Error).message}`);
+        return 2;
+      }
+    }
+
+    if (values.json) {
+      logOut(JSON.stringify(report, null, 2));
+    } else {
+      logOut("=== AgentGuard Supply-Chain Audit ===");
+      logOut(
+        `Verdict: ${report.verdict.toUpperCase()} | Risk Score: ${report.overallRiskScore}/100`,
+      );
+      logOut(
+        `Tools: ${report.totalTools} (Allowed: ${report.allowedTools}, Warned: ${report.warnedTools}, Blocked: ${report.blockedTools}) | Servers: ${report.totalServers} (Allowed: ${report.allowedServers}, Warned: ${report.warnedServers}, Blocked: ${report.blockedServers})`,
+      );
+      if (report.pinVerification) {
+        logOut(
+          `Lockfile Pinning: ${report.pinVerification.verified ? "VERIFIED" : "DRIFT DETECTED"} | Rug-Pull: ${report.pinVerification.rugPullDetected ? "YES (ALERT)" : "No"} | Unchanged: ${report.pinVerification.unchangedCount}/${report.pinVerification.totalBaseline}`,
+        );
+      }
+      if (values["write-lockfile"]) {
+        logOut(`[OK] Lockfile written to ${values["write-lockfile"]}`);
+      }
+      for (const f of report.findings) {
+        const loc = f.field ? ` [${f.field}]` : "";
+        logOut(`- [${f.severity.toUpperCase()}] ${f.code} (${f.targetType}:${f.targetName}${loc}) ${f.message}`);
       }
     }
 
