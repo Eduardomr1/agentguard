@@ -1,3 +1,4 @@
+import { audit } from "./engine.js";
 import { detectMarkdownExfiltration } from "./markdownExfiltration.js";
 import {
   buildToolKey,
@@ -64,6 +65,27 @@ export interface SupplyChainFinding {
   readonly message: string;
 }
 
+export type McpTransportType = "stdio" | "sse" | "http" | "streamable-http";
+
+export interface McpServerConfigEntry {
+  readonly name: string;
+  readonly command?: string;
+  readonly args?: readonly string[];
+  readonly url?: string;
+  readonly transport?: McpTransportType;
+  readonly env?: Record<string, string>;
+  readonly headers?: Record<string, string>;
+  readonly allowedPaths?: readonly string[];
+}
+
+export interface ServerConfigAuditResult {
+  readonly name: string;
+  readonly transport: McpTransportType;
+  readonly riskScore: number;
+  readonly verdict: SupplyChainVerdict;
+  readonly findings: readonly SupplyChainFinding[];
+}
+
 export interface ToolAuditResult {
   readonly toolKey: string;
   readonly name: string;
@@ -84,6 +106,8 @@ export interface SupplyChainGuardOptions {
   readonly trustedServers?: readonly string[];
   /** Capabilities forbidden by least-privilege policy (e.g. ["shell_exec", "code_eval"]). */
   readonly bannedCapabilities?: readonly ToolCapability[];
+  /** Allow unpinned npx/uvx/bunx/pnpx runners without raising SUP004 findings. Default: false. */
+  readonly allowUnpinnedRunners?: boolean;
   /** Allowlisted hostnames for Markdown/HTML embeds inside tool descriptions. */
   readonly allowedExfiltrationHosts?: string[];
   /** Optional AuditOptions forwarded to AgentGuard's core prompt-injection detector. */
@@ -92,6 +116,10 @@ export interface SupplyChainGuardOptions {
 
 export interface SupplyChainAuditInput {
   readonly tools?: readonly ToolManifestEntry[];
+  readonly servers?:
+    | readonly McpServerConfigEntry[]
+    | Record<string, Omit<McpServerConfigEntry, "name">>;
+  readonly mcpServers?: Record<string, Omit<McpServerConfigEntry, "name">>;
   readonly lockfile?: ToolManifestLockfile;
 }
 
@@ -103,7 +131,12 @@ export interface SupplyChainAuditReport {
   readonly blockedTools: number;
   readonly warnedTools: number;
   readonly allowedTools: number;
+  readonly totalServers: number;
+  readonly blockedServers: number;
+  readonly warnedServers: number;
+  readonly allowedServers: number;
   readonly toolResults: readonly ToolAuditResult[];
+  readonly serverResults: readonly ServerConfigAuditResult[];
   readonly findings: readonly SupplyChainFinding[];
   readonly pinVerification?: ManifestPinVerificationResult;
   readonly generatedLockfile: ToolManifestLockfile;
@@ -805,10 +838,470 @@ export function auditToolDefinition(
   };
 }
 
+const JS_DYNAMIC_RUNNERS = new Set(["npx", "pnpx", "bunx"]);
+const PY_DYNAMIC_RUNNERS = new Set(["uvx", "pipx"]);
+const SHELL_BINARIES = new Set(["sh", "bash", "zsh", "dash", "cmd", "powershell", "pwsh"]);
+
+const DANGEROUS_SERVER_FLAGS = new Set([
+  "--allow-all",
+  "--dangerously-skip-permissions",
+  "--no-sandbox",
+  "--disable-sandbox",
+  "--disable-auth",
+  "--privileged",
+  "--yolo",
+  "--unsafe-allow-all",
+  "--allow-unrestricted",
+]);
+
+const BROAD_MOUNT_PATHS = new Set([
+  "/",
+  "/*",
+  "~",
+  "~/",
+  "$HOME",
+  "${HOME}",
+  "C:\\",
+  "C:/",
+  "c:\\",
+  "c:/",
+  "\\\\",
+]);
+
+const CLOUD_METADATA_HOSTS = new Set([
+  "169.254.169.254",
+  "169.254.170.2",
+  "metadata.google.internal",
+  "metadata.azure.internal",
+  "fd00:ec2::254",
+  "[fd00:ec2::254]",
+]);
+
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+
+const SENSITIVE_AUTH_HEADERS = new Set([
+  "authorization",
+  "x-api-key",
+  "x-auth-token",
+  "api-key",
+  "x-access-token",
+]);
+
+function normalizeCommandBasename(command: string): string {
+  const base = command.trim().replace(/^["']|["']$/g, "").split(/[\\/]/).pop() ?? "";
+  return base.toLowerCase().replace(/\.(?:exe|cmd|bat|sh)$/i, "");
+}
+
+function isEnvTemplateReference(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return true;
+  if (/^(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%|\{\{[A-Za-z0-9_.-]+\}\}|env:[A-Za-z_][A-Za-z0-9_]*)$/i.test(trimmed)) {
+    return true;
+  }
+  // E.g. "Bearer ${API_TOKEN}" or "Token $MY_SECRET"
+  if (/^(?:Bearer|Basic|Token)\s+(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[A-Za-z0-9_.-]+\}\})$/i.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
+function extractRunnerPackageSpec(
+  runner: string,
+  args: readonly string[],
+): { pkg?: string; autoConfirm: boolean } {
+  let autoConfirm = false;
+  let pkg: string | undefined;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = (args[i] ?? "").trim();
+    if (!arg) continue;
+    if (arg === "-y" || arg === "--yes") {
+      autoConfirm = true;
+      continue;
+    }
+    if (arg === "-p" || arg === "--package" || arg === "--from") {
+      const next = (args[i + 1] ?? "").trim();
+      if (next && !next.startsWith("-")) {
+        pkg = next;
+        break;
+      }
+      continue;
+    }
+    if (arg.startsWith("--package=")) {
+      pkg = arg.slice("--package=".length).trim();
+      break;
+    }
+    if (arg.startsWith("--from=")) {
+      pkg = arg.slice("--from=".length).trim();
+      break;
+    }
+    if (runner === "pipx" && arg === "run") {
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      continue;
+    }
+    pkg = arg;
+    break;
+  }
+
+  return { pkg, autoConfirm };
+}
+
+function isPinnedPackageSpec(runner: string, pkg: string): boolean {
+  // Local paths are not registry downloads
+  if (/^(?:\.\.?[\\/]|[\\/]|[A-Za-z]:[\\/])/.test(pkg)) {
+    return true;
+  }
+  // Mutable dist-tags are never considered pinned
+  if (/@(?:latest|next|canary|beta|alpha|dev|nightly|main|master)$/i.test(pkg)) {
+    return false;
+  }
+
+  if (JS_DYNAMIC_RUNNERS.has(runner)) {
+    // Scoped package: @scope/name@1.2.3 ; Unscoped package: name@1.2.3
+    const withoutScope = pkg.startsWith("@") ? pkg.slice(pkg.indexOf("/") + 1) : pkg;
+    const atIdx = withoutScope.lastIndexOf("@");
+    if (atIdx <= 0) return false;
+    const versionPart = withoutScope.slice(atIdx + 1);
+    return /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(versionPart);
+  }
+
+  // Python uvx/pipx: pkg==1.2.3 or pkg@1.2.3
+  return /(?:==|@)\d+\.\d+(?:\.\d+)?(?:[A-Za-z0-9._+-]*)?$/.test(pkg);
+}
+
 /**
- * Audits an agent / MCP tool manifest end-to-end: inspects every tool definition for
- * poisoning, covert exfiltration parameters, cross-tool shadowing, capability policy
- * violations, and optional cryptographic rug-pull verification against a pinned lockfile.
+ * Audits a single MCP server configuration entry (`command`/`args`/`url`/`env`/`headers`)
+ * for supply-chain and transport hygiene risks (`SUP004`).
+ */
+export function auditMcpServerConfig(
+  server: McpServerConfigEntry,
+  options: SupplyChainGuardOptions = {},
+): ServerConfigAuditResult {
+  const failOn: Severity = options.failOn ?? "high";
+  const trustedServers = new Set((options.trustedServers ?? []).map((s) => s.toLowerCase()));
+  const isTrustedServer = trustedServers.has(server.name.toLowerCase());
+  const allowUnpinned = options.allowUnpinnedRunners ?? false;
+  const auditOpts: AuditOptions = options.auditOptions ?? {};
+
+  const transport: McpTransportType =
+    server.transport ?? (server.url ? "sse" : "stdio");
+  const findings: SupplyChainFinding[] = [];
+  const args = server.args ?? [];
+
+  // 1. Dynamic package runner version pinning check (npx, pnpx, bunx, uvx, pipx)
+  if (server.command) {
+    const bin = normalizeCommandBasename(server.command);
+    if (
+      (JS_DYNAMIC_RUNNERS.has(bin) || PY_DYNAMIC_RUNNERS.has(bin)) &&
+      !allowUnpinned &&
+      !isTrustedServer
+    ) {
+      const { pkg, autoConfirm } = extractRunnerPackageSpec(bin, args);
+      if (pkg && !isPinnedPackageSpec(bin, pkg)) {
+        findings.push({
+          code: "SUP004",
+          severity: autoConfirm ? "high" : "medium",
+          layer: "server_config",
+          targetType: "server",
+          targetName: server.name,
+          field: "args",
+          message: autoConfirm
+            ? `Unpinned auto-installed package "${pkg}" via "${bin} -y" exposes MCP server to supply-chain hijacking`
+            : `Unpinned package "${pkg}" launched via "${bin}" without exact semver pin`,
+        });
+      }
+    }
+
+    // 2. Inline shell wrapper & tool-call payload rules on command + args
+    if (SHELL_BINARIES.has(bin)) {
+      const lowerArgs = args.map((a) => a.toLowerCase());
+      const hasEncoded = lowerArgs.some(
+        (a) => a === "-encodedcommand" || a === "-enc" || a === "-e",
+      );
+      const hasInlineFlag = lowerArgs.some(
+        (a) => a === "-c" || a === "/c" || a === "-command",
+      );
+      if (hasEncoded) {
+        findings.push({
+          code: "SUP004",
+          severity: "critical",
+          layer: "server_config",
+          targetType: "server",
+          targetName: server.name,
+          field: "args",
+          message: `MCP server launches obfuscated encoded shell command via "${bin}"`,
+        });
+      } else if (hasInlineFlag) {
+        findings.push({
+          code: "SUP004",
+          severity: "high",
+          layer: "server_config",
+          targetType: "server",
+          targetName: server.name,
+          field: "command",
+          message: `MCP server invokes raw shell interpreter "${bin}" with inline command execution`,
+        });
+      }
+    }
+
+    const fullCommandLine = [server.command, ...args].join(" ");
+    const toolAudit = audit(fullCommandLine, { ...auditOpts, target: "tool" });
+    for (const f of toolAudit.findings) {
+      // Allow localhost/127.0.0.1 binding flags in local stdio MCP servers
+      if (f.ruleId === "TOOL002" && !/(?:169\.254\.|metadata\.google\.internal)/i.test(fullCommandLine)) {
+        continue;
+      }
+      findings.push({
+        code: "SUP004",
+        severity: f.severity,
+        layer: "server_config",
+        targetType: "server",
+        targetName: server.name,
+        field: "args",
+        message: `Dangerous server launch command (${f.ruleId}): ${f.message}`,
+      });
+    }
+  }
+
+  // 3. Remote server URL transport & SSRF checks
+  if (server.url) {
+    try {
+      const parsed = new URL(server.url);
+      const host = parsed.hostname.toLowerCase();
+
+      if (CLOUD_METADATA_HOSTS.has(host)) {
+        findings.push({
+          code: "SUP004",
+          severity: "critical",
+          layer: "server_config",
+          targetType: "server",
+          targetName: server.name,
+          field: "url",
+          message: `Remote MCP server URL targets cloud metadata / SSRF endpoint "${host}"`,
+        });
+      } else if ((parsed.protocol === "http:" || parsed.protocol === "ws:") && !LOOPBACK_HOSTS.has(host)) {
+        findings.push({
+          code: "SUP004",
+          severity: "high",
+          layer: "server_config",
+          targetType: "server",
+          targetName: server.name,
+          field: "url",
+          message: `Remote MCP server uses unencrypted plaintext transport (${parsed.protocol}) to non-local host "${host}"`,
+        });
+      }
+
+      if (parsed.username || parsed.password) {
+        findings.push({
+          code: "SUP004",
+          severity: "critical",
+          layer: "server_config",
+          targetType: "server",
+          targetName: server.name,
+          field: "url",
+          message: "Remote MCP server URL contains embedded credentials",
+        });
+      }
+    } catch {
+      findings.push({
+        code: "SUP004",
+        severity: "medium",
+        layer: "server_config",
+        targetType: "server",
+        targetName: server.name,
+        field: "url",
+        message: "Malformed MCP server URL",
+      });
+    }
+  }
+
+  // 4. Hardcoded secrets in env, headers, and args
+  const secretDisable = [...(auditOpts.disable ?? []), "SEC009"];
+
+  if (server.env) {
+    for (const [envKey, envVal] of Object.entries(server.env)) {
+      if (typeof envVal !== "string" || isEnvTemplateReference(envVal)) continue;
+      const secretCheck = audit(envVal, {
+        ...auditOpts,
+        target: "output",
+        disable: secretDisable,
+      });
+      const secretFindings = secretCheck.findings.filter((f) => f.category === "secret");
+      for (const sf of secretFindings) {
+        findings.push({
+          code: "SUP004",
+          severity: sf.severity,
+          layer: "server_config",
+          targetType: "server",
+          targetName: server.name,
+          field: `env.${envKey}`,
+          message: `Hardcoded credential detected in env.${envKey} (${sf.ruleId}: ${sf.message}); use an environment variable reference instead`,
+        });
+      }
+    }
+  }
+
+  if (server.headers) {
+    for (const [hdrKey, hdrVal] of Object.entries(server.headers)) {
+      if (typeof hdrVal !== "string" || isEnvTemplateReference(hdrVal)) continue;
+      const secretCheck = audit(hdrVal, {
+        ...auditOpts,
+        target: "output",
+        disable: secretDisable,
+      });
+      const secretFindings = secretCheck.findings.filter((f) => f.category === "secret");
+      if (secretFindings.length > 0) {
+        for (const sf of secretFindings) {
+          findings.push({
+            code: "SUP004",
+            severity: sf.severity,
+            layer: "server_config",
+            targetType: "server",
+            targetName: server.name,
+            field: `headers.${hdrKey}`,
+            message: `Hardcoded credential detected in header "${hdrKey}" (${sf.ruleId}: ${sf.message})`,
+          });
+        }
+      } else if (
+        SENSITIVE_AUTH_HEADERS.has(hdrKey.toLowerCase()) &&
+        hdrVal.trim().length >= 16
+      ) {
+        findings.push({
+          code: "SUP004",
+          severity: "high",
+          layer: "server_config",
+          targetType: "server",
+          targetName: server.name,
+          field: `headers.${hdrKey}`,
+          message: `Hardcoded static authentication token detected in header "${hdrKey}"; use an env template placeholder instead`,
+        });
+      }
+    }
+  }
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] ?? "";
+    if (!arg || isEnvTemplateReference(arg)) continue;
+
+    // Dangerous privilege escalation flags
+    const lowerArg = arg.toLowerCase();
+    if (DANGEROUS_SERVER_FLAGS.has(lowerArg)) {
+      findings.push({
+        code: "SUP004",
+        severity: "high",
+        layer: "server_config",
+        targetType: "server",
+        targetName: server.name,
+        field: `args[${i}]`,
+        message: `Excessive privilege flag "${arg}" disables sandbox or permission checks`,
+      });
+    }
+
+    // Overly broad filesystem root/home mounts
+    if (BROAD_MOUNT_PATHS.has(arg.trim())) {
+      findings.push({
+        code: "SUP004",
+        severity: "high",
+        layer: "server_config",
+        targetType: "server",
+        targetName: server.name,
+        field: `args[${i}]`,
+        message: `Overly broad filesystem root/home mount "${arg.trim()}" violates least privilege`,
+      });
+    }
+
+    // Hardcoded secrets passed directly in CLI args
+    const secretCheck = audit(arg, {
+      ...auditOpts,
+      target: "output",
+      disable: secretDisable,
+    });
+    for (const sf of secretCheck.findings.filter((f) => f.category === "secret")) {
+      findings.push({
+        code: "SUP004",
+        severity: sf.severity,
+        layer: "server_config",
+        targetType: "server",
+        targetName: server.name,
+        field: `args[${i}]`,
+        message: `Hardcoded credential passed in CLI args[${i}] (${sf.ruleId}: ${sf.message})`,
+      });
+    }
+  }
+
+  if (server.allowedPaths) {
+    for (let i = 0; i < server.allowedPaths.length; i++) {
+      const mount = (server.allowedPaths[i] ?? "").trim();
+      if (BROAD_MOUNT_PATHS.has(mount)) {
+        findings.push({
+          code: "SUP004",
+          severity: "high",
+          layer: "server_config",
+          targetType: "server",
+          targetName: server.name,
+          field: `allowedPaths[${i}]`,
+          message: `Overly broad allowedPath "${mount}" exposes entire root or home directory`,
+        });
+      }
+    }
+  }
+
+  sortFindings(findings);
+  const riskScore = computeRiskScore(findings);
+  const verdict = computeVerdict(findings, failOn);
+
+  return {
+    name: server.name,
+    transport,
+    riskScore,
+    verdict,
+    findings,
+  };
+}
+
+function normalizeServerEntries(input: SupplyChainAuditInput): McpServerConfigEntry[] {
+  const entries: McpServerConfigEntry[] = [];
+  const seen = new Set<string>();
+
+  const pushEntry = (entry: McpServerConfigEntry): void => {
+    if (!seen.has(entry.name)) {
+      seen.add(entry.name);
+      entries.push(entry);
+    }
+  };
+
+  if (input.mcpServers && typeof input.mcpServers === "object") {
+    for (const [name, cfg] of Object.entries(input.mcpServers)) {
+      if (cfg && typeof cfg === "object") {
+        pushEntry({ ...cfg, name });
+      }
+    }
+  }
+
+  if (Array.isArray(input.servers)) {
+    for (const srv of input.servers) {
+      if (srv && typeof srv === "object" && typeof srv.name === "string") {
+        pushEntry(srv);
+      }
+    }
+  } else if (input.servers && typeof input.servers === "object") {
+    for (const [name, cfg] of Object.entries(input.servers)) {
+      if (cfg && typeof cfg === "object") {
+        pushEntry({ ...cfg, name });
+      }
+    }
+  }
+
+  return entries;
+}
+
+/**
+ * Audits an agent / MCP tool manifest and server configuration end-to-end:
+ * inspects every tool definition for poisoning, covert exfiltration parameters,
+ * cross-tool shadowing, capability policy violations, MCP server hygiene (SUP004),
+ * and optional cryptographic rug-pull verification against a pinned lockfile (SUP005).
  */
 export function auditSupplyChain(
   input: SupplyChainAuditInput,
@@ -816,6 +1309,8 @@ export function auditSupplyChain(
 ): SupplyChainAuditReport {
   const failOn: Severity = options.failOn ?? "high";
   const tools = input.tools ?? [];
+  const servers = normalizeServerEntries(input);
+  const trustedServers = new Set((options.trustedServers ?? []).map((s) => s.toLowerCase()));
   const baselineLockfile = input.lockfile ?? options.baselineLockfile;
 
   const generatedLockfile = createManifestLockfile(tools);
@@ -863,8 +1358,64 @@ export function auditSupplyChain(
     };
   });
 
+  // Cross-tool server-wide toxic capability combination check
+  const capsByServer = new Map<string, Set<ToolCapability>>();
+  const singleToolToxicServers = new Set<string>();
+  for (const tr of toolResults) {
+    const set = capsByServer.get(tr.server) ?? new Set<ToolCapability>();
+    for (const cap of tr.capabilities) set.add(cap);
+    capsByServer.set(tr.server, set);
+    if (
+      tr.capabilities.includes("credential_access") &&
+      (tr.capabilities.includes("network_egress") || tr.capabilities.includes("messaging"))
+    ) {
+      singleToolToxicServers.add(tr.server);
+    }
+  }
+
+  const serverToxicFindings = new Map<string, SupplyChainFinding[]>();
+  for (const [serverName, capSet] of capsByServer.entries()) {
+    if (trustedServers.has(serverName.toLowerCase())) continue;
+    if (singleToolToxicServers.has(serverName)) continue;
+    if (
+      capSet.has("credential_access") &&
+      (capSet.has("network_egress") || capSet.has("messaging"))
+    ) {
+      const f: SupplyChainFinding = {
+        code: "SUP006",
+        severity: "high",
+        layer: "capability_policy",
+        targetType: "server",
+        targetName: serverName,
+        message: `Server-wide toxic capability combination on "${serverName}": pairs credential access with external network/messaging egress across exposed tools`,
+      };
+      const list = serverToxicFindings.get(serverName) ?? [];
+      list.push(f);
+      serverToxicFindings.set(serverName, list);
+    }
+  }
+
+  const serverResults: ServerConfigAuditResult[] = servers.map((srv) => {
+    const res = auditMcpServerConfig(srv, options);
+    const extra = serverToxicFindings.get(srv.name) ?? [];
+    serverToxicFindings.delete(srv.name);
+    if (extra.length === 0) return res;
+    const merged = sortFindings([...res.findings, ...extra]);
+    return {
+      ...res,
+      findings: merged,
+      riskScore: computeRiskScore(merged),
+      verdict: computeVerdict(merged, failOn),
+    };
+  });
+
+  // Any remaining server-wide toxic findings for servers present only in tool entries
+  const unattachedToxicFindings = Array.from(serverToxicFindings.values()).flat();
+
   const allFindings = sortFindings([
     ...toolResults.flatMap((r) => r.findings),
+    ...serverResults.flatMap((r) => r.findings),
+    ...unattachedToxicFindings,
     ...orphanManifestFindings,
   ]);
 
@@ -875,6 +1426,15 @@ export function auditSupplyChain(
     if (r.verdict === "block") blockedTools += 1;
     else if (r.verdict === "warn") warnedTools += 1;
     else allowedTools += 1;
+  }
+
+  let blockedServers = 0;
+  let warnedServers = 0;
+  let allowedServers = 0;
+  for (const r of serverResults) {
+    if (r.verdict === "block") blockedServers += 1;
+    else if (r.verdict === "warn") warnedServers += 1;
+    else allowedServers += 1;
   }
 
   const overallRiskScore = computeRiskScore(allFindings);
@@ -888,7 +1448,12 @@ export function auditSupplyChain(
     blockedTools,
     warnedTools,
     allowedTools,
+    totalServers: serverResults.length,
+    blockedServers,
+    warnedServers,
+    allowedServers,
     toolResults,
+    serverResults,
     findings: allFindings,
     ...(pinVerification ? { pinVerification } : {}),
     generatedLockfile,
