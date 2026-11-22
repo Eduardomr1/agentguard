@@ -2,6 +2,8 @@ import * as readline from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { audit, exceeds } from "./engine.js";
 import { auditToolCall } from "./guard.js";
+import { analyzeExecutionTrace } from "./loopGuard.js";
+import type { ExecutionStepInput, LoopGuardOptions } from "./loopGuard.js";
 import { createManifestLockfile, verifyManifestPin } from "./manifestPinning.js";
 import { auditRagBatch } from "./ragGuard.js";
 import { redactText } from "./redact.js";
@@ -271,6 +273,112 @@ export const MCP_TOOLS = [
         },
       },
       required: ["tools"],
+    },
+  },
+  {
+    name: "check_execution_budget",
+    description:
+      "Evaluate an agent execution trace against recursion depth, tool call, token/cost budgets, duplicate identical calls, ping-pong cycles, and sliding-window rate bursts (OWASP LLM10, LOOP001-LOOP005)",
+    inputSchema: {
+      type: "object",
+      properties: {
+        steps: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              toolName: {
+                type: "string",
+                description: "Tool or function name invoked in this step",
+              },
+              arguments: {
+                description: "Arguments passed to the tool (object, JSON string, or primitive)",
+              },
+              depth: {
+                type: "number",
+                description: "Recursion or call-stack depth (0-based)",
+              },
+              tokens: {
+                type: "number",
+                description: "Total tokens consumed by this step",
+              },
+              promptTokens: {
+                type: "number",
+                description: "Input/prompt tokens consumed by this step",
+              },
+              completionTokens: {
+                type: "number",
+                description: "Output/completion tokens consumed by this step",
+              },
+              costUsd: {
+                type: "number",
+                description: "Estimated USD cost incurred by this step",
+              },
+              timestampMs: {
+                type: "number",
+                description: "Step execution timestamp in epoch milliseconds",
+              },
+              agentId: {
+                type: "string",
+                description: "Optional caller or subagent identifier",
+              },
+              callId: {
+                type: "string",
+                description: "Optional call or trace span identifier",
+              },
+            },
+            required: ["toolName"],
+          },
+          description: "Ordered sequence of execution steps to inspect",
+        },
+        maxDepth: {
+          type: "number",
+          description: "Maximum allowed recursion/call depth (default: 8)",
+        },
+        maxToolCalls: {
+          type: "number",
+          description: "Maximum total tool invocations permitted (default: 25)",
+        },
+        maxTokens: {
+          type: "number",
+          description: "Maximum cumulative token budget (default: 100000)",
+        },
+        maxCostUsd: {
+          type: "number",
+          description: "Maximum cumulative USD cost cap (default: 1.0)",
+        },
+        maxIdenticalCalls: {
+          type: "number",
+          description: "Identical tool+argument repetitions before halting (default: 3)",
+        },
+        maxCycleRepeats: {
+          type: "number",
+          description: "Full 2-step or 3-step ping-pong cycle repetitions before halting (default: 2)",
+        },
+        burstWindowMs: {
+          type: "number",
+          description: "Sliding-window duration in milliseconds for rate burst detection (default: 10000)",
+        },
+        maxCallsInWindow: {
+          type: "number",
+          description: "Maximum tool calls permitted inside burstWindowMs (default: 10)",
+        },
+        warnThresholdRatio: {
+          type: ["number", "boolean"],
+          description: "Budget utilization ratio (0-1) triggering warn verdict, or false to disable early warnings (default: 0.8)",
+        },
+        identicalCallScope: {
+          type: "string",
+          enum: ["global", "consecutive"],
+          description: "Scope for duplicate identical call tracking (default: global)",
+        },
+        cycleMatchMode: {
+          type: "string",
+          enum: ["canonical", "tool_name"],
+          description: "Match ping-pong cycles by canonical toolName+args or toolName only (default: canonical)",
+        },
+      },
+      required: ["steps"],
     },
   },
 ];
@@ -590,6 +698,10 @@ export class AgentGuardMcpServer {
       };
     }
 
+    if (name === "check_execution_budget") {
+      return this.handleCheckExecutionBudget(args);
+    }
+
     if (typeof args.text !== "string") {
       throw {
         code: JSON_RPC_ERRORS.INVALID_PARAMS,
@@ -691,6 +803,103 @@ export class AgentGuardMcpServer {
           code: JSON_RPC_ERRORS.METHOD_NOT_FOUND,
           message: `Unknown tool: ${name}`,
         };
+    }
+  }
+
+  private handleCheckExecutionBudget(
+    args: any,
+  ): { content: Array<{ type: "text"; text: string }> } {
+    if (!Array.isArray(args.steps)) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'steps' must be an array for check_execution_budget",
+      };
+    }
+
+    const steps: ExecutionStepInput[] = args.steps.map((entry: unknown, idx: number) => {
+      if (
+        !entry ||
+        typeof entry !== "object" ||
+        Array.isArray(entry) ||
+        typeof (entry as Record<string, unknown>).toolName !== "string" ||
+        ((entry as Record<string, unknown>).toolName as string).trim().length === 0
+      ) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: `Invalid step at index ${idx}: object with non-empty 'toolName' string is required`,
+        };
+      }
+      return entry as ExecutionStepInput;
+    });
+
+    const numericOptionKeys = [
+      "maxDepth",
+      "maxToolCalls",
+      "maxTokens",
+      "maxCostUsd",
+      "maxIdenticalCalls",
+      "maxCycleRepeats",
+      "burstWindowMs",
+      "maxCallsInWindow",
+    ] as const;
+
+    const loopOptions: Record<string, unknown> = {};
+    for (const key of numericOptionKeys) {
+      if (args[key] !== undefined) {
+        if (typeof args[key] !== "number" || Number.isNaN(args[key])) {
+          throw {
+            code: JSON_RPC_ERRORS.INVALID_PARAMS,
+            message: `Tool argument '${key}' must be a valid number`,
+          };
+        }
+        loopOptions[key] = args[key];
+      }
+    }
+
+    if (args.warnThresholdRatio !== undefined) {
+      if (
+        args.warnThresholdRatio !== false &&
+        (typeof args.warnThresholdRatio !== "number" || Number.isNaN(args.warnThresholdRatio))
+      ) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: "Tool argument 'warnThresholdRatio' must be a number in (0, 1] or false",
+        };
+      }
+      loopOptions.warnThresholdRatio = args.warnThresholdRatio;
+    }
+
+    const enumSpecs: ReadonlyArray<readonly [string, readonly string[]]> = [
+      ["identicalCallScope", ["global", "consecutive"]],
+      ["cycleMatchMode", ["canonical", "tool_name"]],
+    ];
+    for (const [key, allowed] of enumSpecs) {
+      if (args[key] !== undefined) {
+        if (typeof args[key] !== "string" || !allowed.includes(args[key])) {
+          throw {
+            code: JSON_RPC_ERRORS.INVALID_PARAMS,
+            message: `Tool argument '${key}' must be ${allowed.map((v) => `'${v}'`).join(" or ")}`,
+          };
+        }
+        loopOptions[key] = args[key];
+      }
+    }
+
+    try {
+      const report = analyzeExecutionTrace(steps, loopOptions as LoopGuardOptions);
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(report),
+          },
+        ],
+      };
+    } catch (err: any) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: err?.message || "Invalid parameters for check_execution_budget",
+      };
     }
   }
 

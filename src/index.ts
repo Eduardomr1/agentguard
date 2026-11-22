@@ -46,3 +46,4 @@ export * from "./session.js";
 export * from "./ragGuard.js";
 export * from "./manifestPinning.js";
 export * from "./supplyChainGuard.js";
+export * from "./loopGuard.js";
