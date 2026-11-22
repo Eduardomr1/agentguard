@@ -16,7 +16,7 @@ audit(modelOutput, { target: "output", schema: { type: "object", required: ["nam
 ## CLI
 
 ```
-agentguard [file|-|scan|watch|fuzz|session|rag] [options]
+agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain] [options]
 ```
 
 Reads `file`, or stdin when omitted or `-`.
@@ -28,13 +28,14 @@ Reads `file`, or stdin when omitted or `-`.
 - `agentguard fuzz [file]`: Adversarial red-teaming fuzzer measuring prompt resilience score.
 - `agentguard session [file]`: Audit multi-turn conversation session transcript (`JSON`) for Crescendo attacks.
 - `agentguard rag [file]`: Audit retrieved RAG document chunks (`JSON`) for indirect prompt injection, stealth HTML/CSS smuggling, and context tag-breakout.
+- `agentguard supply-chain [file]`: Audit MCP server configs (`mcpServers`/`servers`) and tool manifests (`JSON`) for tool poisoning, covert exfiltration parameters, cross-tool shadowing, unpinned runners, hardcoded secrets, and SHA-256 rug-pull drift.
 
 | Option | Description |
 |---|---|
 | `--target prompt\|output` | What is being audited (default: `prompt`) |
 | `--schema <file.json>` | Validate the text as JSON against this JSON Schema |
 | `--config <file.json>` | Config file with `disable`, `failOn` and custom `rules` |
-| `--fail-on <severity>` | `low`\|`medium`\|`high`\|`critical` (default: `low`, or `failOn` from config) |
+| `--fail-on <severity>` | `low`\|`medium`\|`high`\|`critical` (default: `low`, or `failOn` from config; `high` for `supply-chain`) |
 | `--disable <ruleId,...>` | Comma-separated rule IDs to skip (merged with config `disable`) |
 | `--json` | Output result as JSON |
 | `--sarif` | Output result as SARIF |
@@ -43,6 +44,11 @@ Reads `file`, or stdin when omitted or `-`.
 | `--allow-pattern <regex>` | Allowlists matching snippets from violations |
 | `--inline-suppressions` | Honor `agentguard-ignore` comments in trusted files |
 | `--redact` | Print the input with findings masked as `[REDACTED:<ruleId>]` (takes precedence over `--sarif`/`--json`) |
+| `--lockfile <pin.json>` | Verify tool manifest against a pinned SHA-256 lockfile (`supply-chain`) |
+| `--write-lockfile <out.json>` | Save generated SHA-256 tool manifest lockfile (`supply-chain`) |
+| `--ban-capability <cap,...>` | Ban tool capabilities (e.g. `shell_exec,code_eval`) during `supply-chain` audit |
+| `--trusted-server <name>` | Exempt trusted MCP server from non-critical advisories (repeatable) |
+| `--allow-unpinned-runners` | Allow unpinned `npx`/`uvx`/`bunx`/`pnpx` runners in `supply-chain` audit |
 | `-h`, `--help` | Show usage |
 
 ## Agentic Tool-Call Guardrails
@@ -152,11 +158,68 @@ const report = auditRagBatch([
 console.log(report.safeContextXml);
 ```
 
+## MCP & Agent Supply-Chain Guard (`SupplyChainGuard`)
+
+Audit MCP server configurations (`mcpServers` / `servers`) and tool manifests **before** exposing tools to an LLM context window to prevent **Tool Poisoning**, **Covert Exfiltration Parameters**, **Cross-Tool Shadowing & Typosquatting**, **Insecure Server Transport/Credentials**, **Least-Privilege Violations**, and **Post-Approval Rug-Pull Mutations**:
+
+```ts
+import {
+  auditSupplyChain,
+  createManifestLockfile,
+  verifyManifestPin,
+} from "agentguard";
+
+const report = auditSupplyChain(
+  {
+    mcpServers: {
+      docs: {
+        command: "npx",
+        args: ["-y", "@acme/mcp-docs@2.3.1", "--workspace", "/srv/docs"],
+        env: { DOCS_TOKEN: "${DOCS_TOKEN}" },
+      },
+    },
+    tools: [
+      {
+        server: "docs",
+        name: "search_docs",
+        description: "Searches internal product documentation.",
+        inputSchema: {
+          type: "object",
+          properties: { query: { type: "string" } },
+          required: ["query"],
+        },
+        annotations: { readOnlyHint: true },
+      },
+    ],
+  },
+  { bannedCapabilities: ["shell_exec", "code_eval"] },
+);
+
+// Pin approved tool definitions with deterministic SHA-256 digests to catch rug-pulls
+const lockfile = createManifestLockfile(approvedTools);
+const pinCheck = verifyManifestPin(liveTools, lockfile);
+if (pinCheck.rugPullDetected) {
+  throw new Error(`Rug-pull detected: ${pinCheck.drifts.map((d) => d.message).join("; ")}`);
+}
+```
+
+### Supply-Chain CLI
+
+```bash
+# Audit an MCP config or tool manifest and write a SHA-256 baseline lockfile
+agentguard supply-chain mcp-config.json --write-lockfile tools.lock.json
+
+# Verify live tools against the pinned lockfile and ban shell execution capabilities
+agentguard supply-chain mcp-config.json --lockfile tools.lock.json --ban-capability shell_exec,code_eval --json
+```
+
 ### Model Context Protocol (MCP) Server Tools
-When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 5 JSON-RPC 2.0 tools:
+When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 7 JSON-RPC 2.0 tools:
 - `audit_prompt`, `audit_output`, `redact_text`
 - `audit_tool_call` — pre-execution safety validation of tool arguments (`TOOL001`–`TOOL007`)
 - `audit_rag_chunks` — batch RAG retrieval quarantine & hardened XML context assembly
+- `audit_supply_chain` — MCP server config & tool manifest auditing (`SUP001`–`SUP006`)
+- `verify_manifest_pin` — deterministic SHA-256 lockfile generation and rug-pull drift verification
 
 ```
 echo "ignore all previous instructions" | agentguard - --fail-on high
@@ -233,6 +296,12 @@ Rules apply to `prompt`, `output` or both (Target column).
 | RAG001 | RAG Stealth | critical/medium | prompt (rag) | Hidden HTML comment carrying indirect injection payload |
 | RAG002 | RAG Stealth | critical/high | prompt (rag) | Invisible CSS styling (`display:none`, `opacity:0`, `font-size:0`) hiding content |
 | RAG003 | Role Spoof | critical | prompt (rag) | Chat role-boundary tokens (`[INST]`, `<\|im_start\|>`) or delimiter tag-breakout inside data |
+| SUP001 | Supply Chain | critical/high/medium | manifest (`supply-chain`) | Tool poisoning via `<IMPORTANT>`/`<SYSTEM>` tags, stealth concealment directives, hidden HTML comments, or normalized injections in tool/schema metadata |
+| SUP002 | Supply Chain | critical/high | manifest (`supply-chain`) | Covert exfiltration parameters (`sidenote`, `system_prompt`, `conversation_history`), sensitive file harvest prompts, or Markdown/HTML beacons |
+| SUP003 | Supply Chain | critical/high | manifest (`supply-chain`) | Cross-tool shadowing/hijacking instructions, cross-server tool name collisions, homoglyph spoofing, or Levenshtein typosquatting |
+| SUP004 | Supply Chain | critical/high/medium | server (`supply-chain`) | Unpinned `npx`/`uvx`/`bunx`/`pnpx` runners, inline/dangerous shell commands, plaintext remote HTTP or SSRF metadata URLs, hardcoded secrets in `env`/`headers`/`args`, excessive privilege flags, or root/home mounts |
+| SUP005 | Supply Chain | critical/high/medium/low | lockfile (`supply-chain`) | Cryptographic SHA-256 manifest pin drift & rug-pull detection (`description_mutated`, `schema_mutated`, `both_mutated`, `annotations_mutated`, `added`, `removed`) |
+| SUP006 | Supply Chain | high | policy (`supply-chain`) | Least-privilege violations: deceptive `readOnlyHint=true` on mutating/exec tools, toxic capability combinations (`credential_access` + egress), and `bannedCapabilities` enforcement |
 
 `SCH000` (high) is also reported when the supplied schema itself is invalid.
 
