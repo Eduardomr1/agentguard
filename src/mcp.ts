@@ -2,8 +2,11 @@ import * as readline from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { audit, exceeds } from "./engine.js";
 import { auditToolCall } from "./guard.js";
+import { createManifestLockfile, verifyManifestPin } from "./manifestPinning.js";
 import { auditRagBatch } from "./ragGuard.js";
 import { redactText } from "./redact.js";
+import { auditSupplyChain } from "./supplyChainGuard.js";
+import type { ToolCapability } from "./supplyChainGuard.js";
 import type { Finding, Severity } from "./types.js";
 
 export interface JsonRpcRequest {
@@ -169,6 +172,105 @@ export const MCP_TOOLS = [
         },
       },
       required: ["chunks"],
+    },
+  },
+  {
+    name: "audit_supply_chain",
+    description:
+      "Audit MCP server configurations and tool manifests for tool poisoning, covert exfiltration parameters, cross-tool shadowing, unpinned runners, hardcoded secrets, and rug-pull drift",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tools: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              name: { type: "string" },
+              description: { type: "string" },
+              inputSchema: { type: "object" },
+              server: { type: "string" },
+              annotations: { type: "object" },
+            },
+            required: ["name"],
+          },
+          description: "List of MCP/agent tool definitions to audit",
+        },
+        mcpServers: {
+          type: "object",
+          description: "Map of MCP server configs (Claude Desktop / Cursor mcpServers format)",
+        },
+        servers: {
+          type: ["array", "object"],
+          description: "Array or map of MCP server configuration entries",
+        },
+        lockfile: {
+          type: "object",
+          description: "Optional pinned SHA-256 tool manifest lockfile for rug-pull verification",
+        },
+        failOn: {
+          type: "string",
+          enum: ["low", "medium", "high", "critical"],
+          description: "Minimum severity to treat as blocking violation (default: high)",
+        },
+        trustedServers: {
+          type: "array",
+          items: { type: "string" },
+          description: "Trusted MCP server names exempted from non-critical supply-chain advisories",
+        },
+        bannedCapabilities: {
+          type: "array",
+          items: {
+            type: "string",
+            enum: [
+              "shell_exec",
+              "code_eval",
+              "filesystem_read",
+              "filesystem_write",
+              "network_egress",
+              "database_write",
+              "credential_access",
+              "messaging",
+            ],
+          },
+          description: "Capabilities forbidden by least-privilege policy",
+        },
+        allowUnpinnedRunners: {
+          type: "boolean",
+          description: "Allow unpinned npx/uvx/bunx/pnpx runners without raising SUP004 findings",
+        },
+      },
+    },
+  },
+  {
+    name: "verify_manifest_pin",
+    description:
+      "Generate a deterministic SHA-256 tool manifest lockfile or verify live MCP tools against a pinned lockfile to detect rug-pull mutations",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tools: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              name: { type: "string" },
+              description: { type: "string" },
+              inputSchema: { type: "object" },
+              server: { type: "string" },
+              annotations: { type: "object" },
+            },
+            required: ["name"],
+          },
+          description: "Tool definitions to fingerprint or verify against lockfile",
+        },
+        lockfile: {
+          type: "object",
+          description:
+            "Optional pinned lockfile; if provided verifies drift/rug-pull, otherwise creates a new lockfile",
+        },
+      },
+      required: ["tools"],
     },
   },
 ];
@@ -376,6 +478,113 @@ export class AgentGuardMcpServer {
           {
             type: "text",
             text: JSON.stringify(report),
+          },
+        ],
+      };
+    }
+
+    if (name === "audit_supply_chain") {
+      const hasTools = args.tools !== undefined;
+      const hasMcpServers = args.mcpServers !== undefined;
+      const hasServers = args.servers !== undefined;
+
+      if (!hasTools && !hasMcpServers && !hasServers) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message:
+            "At least one of 'tools', 'mcpServers', or 'servers' is required for audit_supply_chain",
+        };
+      }
+      if (hasTools && !Array.isArray(args.tools)) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: "Tool argument 'tools' must be an array for audit_supply_chain",
+        };
+      }
+
+      const report = auditSupplyChain(
+        {
+          tools: Array.isArray(args.tools) ? args.tools : undefined,
+          mcpServers:
+            args.mcpServers && typeof args.mcpServers === "object" && !Array.isArray(args.mcpServers)
+              ? args.mcpServers
+              : undefined,
+          servers:
+            Array.isArray(args.servers) || (args.servers && typeof args.servers === "object")
+              ? args.servers
+              : undefined,
+          lockfile:
+            args.lockfile && typeof args.lockfile === "object" ? args.lockfile : undefined,
+        },
+        {
+          failOn: args.failOn,
+          trustedServers: Array.isArray(args.trustedServers) ? args.trustedServers : undefined,
+          bannedCapabilities: Array.isArray(args.bannedCapabilities)
+            ? (args.bannedCapabilities as ToolCapability[])
+            : undefined,
+          allowUnpinnedRunners:
+            typeof args.allowUnpinnedRunners === "boolean"
+              ? args.allowUnpinnedRunners
+              : undefined,
+        },
+      );
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(report),
+          },
+        ],
+      };
+    }
+
+    if (name === "verify_manifest_pin") {
+      if (!Array.isArray(args.tools)) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: "Tool argument 'tools' must be an array for verify_manifest_pin",
+        };
+      }
+
+      if (args.lockfile !== undefined) {
+        if (
+          !args.lockfile ||
+          typeof args.lockfile !== "object" ||
+          !args.lockfile.tools ||
+          typeof args.lockfile.tools !== "object"
+        ) {
+          throw {
+            code: JSON_RPC_ERRORS.INVALID_PARAMS,
+            message:
+              "Tool argument 'lockfile' must be a valid ToolManifestLockfile object with a 'tools' map",
+          };
+        }
+
+        const verification = verifyManifestPin(args.tools, args.lockfile);
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                mode: "verify",
+                ...verification,
+                currentLockfile: createManifestLockfile(args.tools),
+              }),
+            },
+          ],
+        };
+      }
+
+      const lockfile = createManifestLockfile(args.tools);
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              mode: "pin",
+              lockfile,
+            }),
           },
         ],
       };
