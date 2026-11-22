@@ -73,7 +73,7 @@ describe("AgentGuardMcpServer", () => {
       const res = JSON.parse(resStr!);
 
       expect(res.id).toBe(2);
-      expect(res.result.tools).toHaveLength(7);
+      expect(res.result.tools).toHaveLength(8);
 
       const toolNames = res.result.tools.map((t: any) => t.name);
       expect(toolNames).toContain("audit_prompt");
@@ -83,6 +83,7 @@ describe("AgentGuardMcpServer", () => {
       expect(toolNames).toContain("audit_rag_chunks");
       expect(toolNames).toContain("audit_supply_chain");
       expect(toolNames).toContain("verify_manifest_pin");
+      expect(toolNames).toContain("check_execution_budget");
 
       const auditPrompt = res.result.tools.find(
         (t: any) => t.name === "audit_prompt",
@@ -462,7 +463,7 @@ describe("AgentGuardMcpServer", () => {
 
       const parsed = JSON.parse(outputText.trim());
       expect(parsed.id).toBe(500);
-      expect(parsed.result.tools).toHaveLength(7);
+      expect(parsed.result.tools).toHaveLength(8);
     });
   });
 
@@ -751,6 +752,142 @@ describe("AgentGuardMcpServer", () => {
         ))!,
       );
       expect(badLockfile.error.code).toBe(JSON_RPC_ERRORS.INVALID_PARAMS);
+    });
+  });
+
+  describe("tools/call - check_execution_budget", () => {
+    it("exposes schema for check_execution_budget", () => {
+      const tool = MCP_TOOLS.find((t) => t.name === "check_execution_budget");
+      expect(tool).toBeDefined();
+      expect(tool?.inputSchema.required).toEqual(["steps"]);
+      expect(tool?.inputSchema.properties).toHaveProperty("steps");
+      expect(tool?.inputSchema.properties).toHaveProperty("maxDepth");
+      expect(tool?.inputSchema.properties).toHaveProperty("maxToolCalls");
+      expect(tool?.inputSchema.properties).toHaveProperty("maxTokens");
+      expect(tool?.inputSchema.properties).toHaveProperty("maxCostUsd");
+      expect(tool?.inputSchema.properties).toHaveProperty("maxIdenticalCalls");
+      expect(tool?.inputSchema.properties).toHaveProperty("maxCycleRepeats");
+      expect(tool?.inputSchema.properties).toHaveProperty("burstWindowMs");
+      expect(tool?.inputSchema.properties).toHaveProperty("maxCallsInWindow");
+    });
+
+    it("allows clean execution traces and returns budget telemetry", async () => {
+      const server = new AgentGuardMcpServer();
+      const res = JSON.parse(
+        (await server.processLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 901,
+            method: "tools/call",
+            params: {
+              name: "check_execution_budget",
+              arguments: {
+                maxDepth: 6,
+                maxToolCalls: 10,
+                maxTokens: 10000,
+                maxCostUsd: 0.5,
+                steps: [
+                  { toolName: "search_docs", arguments: { q: "llm10" }, depth: 0, tokens: 500, costUsd: 0.01 },
+                  { toolName: "read_doc", arguments: { id: "doc-1" }, depth: 1, tokens: 700, costUsd: 0.02 },
+                ],
+              },
+            },
+          }),
+        ))!,
+      );
+
+      const data = JSON.parse(res.result.content[0].text);
+      expect(data.action).toBe("allow");
+      expect(data.halted).toBe(false);
+      expect(data.violations).toEqual([]);
+      expect(data.budget.toolCallsUsed).toBe(2);
+      expect(data.budget.toolCallsRemaining).toBe(8);
+      expect(data.budget.tokensRemaining).toBe(8800);
+      expect(data.budget.costUsdRemaining).toBe(0.47);
+    });
+
+    it("halts runaway tool loops, ping-pong cycles, depth overflow, and rate bursts", async () => {
+      const server = new AgentGuardMcpServer();
+      const res = JSON.parse(
+        (await server.processLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 902,
+            method: "tools/call",
+            params: {
+              name: "check_execution_budget",
+              arguments: {
+                maxDepth: 3,
+                maxToolCalls: 10,
+                maxTokens: 5000,
+                maxCostUsd: 0.2,
+                maxIdenticalCalls: 3,
+                maxCycleRepeats: 2,
+                burstWindowMs: 1000,
+                maxCallsInWindow: 3,
+                steps: [
+                  { toolName: "fetch", arguments: { b: 2, a: 1 }, depth: 1, tokens: 1500, costUsd: 0.08, timestampMs: 100 },
+                  { toolName: "parse", arguments: { strict: true }, depth: 2, tokens: 1500, costUsd: 0.08, timestampMs: 200 },
+                  { toolName: "fetch", arguments: { a: 1, b: 2 }, depth: 2, tokens: 1500, costUsd: 0.08, timestampMs: 300 },
+                  { toolName: "parse", arguments: { strict: true }, depth: 4, tokens: 1500, costUsd: 0.08, timestampMs: 400 },
+                ],
+              },
+            },
+          }),
+        ))!,
+      );
+
+      const data = JSON.parse(res.result.content[0].text);
+      expect(data.action).toBe("halt");
+      expect(data.halted).toBe(true);
+      const codes = data.violations.map((v: any) => v.code);
+      expect(codes).toContain("LOOP001");
+      expect(codes).toContain("LOOP002");
+      expect(codes).toContain("LOOP004");
+      expect(codes).toContain("LOOP005");
+    });
+
+    it("returns INVALID_PARAMS on malformed steps or out-of-range caps", async () => {
+      const server = new AgentGuardMcpServer();
+
+      const missingSteps = JSON.parse(
+        (await server.processLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 910,
+            method: "tools/call",
+            params: { name: "check_execution_budget", arguments: {} },
+          }),
+        ))!,
+      );
+      expect(missingSteps.error.code).toBe(JSON_RPC_ERRORS.INVALID_PARAMS);
+
+      const badStep = JSON.parse(
+        (await server.processLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 911,
+            method: "tools/call",
+            params: { name: "check_execution_budget", arguments: { steps: [{}] } },
+          }),
+        ))!,
+      );
+      expect(badStep.error.code).toBe(JSON_RPC_ERRORS.INVALID_PARAMS);
+
+      const badCap = JSON.parse(
+        (await server.processLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 912,
+            method: "tools/call",
+            params: {
+              name: "check_execution_budget",
+              arguments: { steps: [{ toolName: "ping" }], maxDepth: -2 },
+            },
+          }),
+        ))!,
+      );
+      expect(badCap.error.code).toBe(JSON_RPC_ERRORS.INVALID_PARAMS);
     });
   });
 });
