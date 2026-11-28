@@ -73,7 +73,7 @@ describe("AgentGuardMcpServer", () => {
       const res = JSON.parse(resStr!);
 
       expect(res.id).toBe(2);
-      expect(res.result.tools).toHaveLength(8);
+      expect(res.result.tools).toHaveLength(9);
 
       const toolNames = res.result.tools.map((t: any) => t.name);
       expect(toolNames).toContain("audit_prompt");
@@ -84,6 +84,7 @@ describe("AgentGuardMcpServer", () => {
       expect(toolNames).toContain("audit_supply_chain");
       expect(toolNames).toContain("verify_manifest_pin");
       expect(toolNames).toContain("check_execution_budget");
+      expect(toolNames).toContain("check_egress_url");
 
       const auditPrompt = res.result.tools.find(
         (t: any) => t.name === "audit_prompt",
@@ -463,7 +464,7 @@ describe("AgentGuardMcpServer", () => {
 
       const parsed = JSON.parse(outputText.trim());
       expect(parsed.id).toBe(500);
-      expect(parsed.result.tools).toHaveLength(8);
+      expect(parsed.result.tools).toHaveLength(9);
     });
   });
 
@@ -888,6 +889,129 @@ describe("AgentGuardMcpServer", () => {
         ))!,
       );
       expect(badCap.error.code).toBe(JSON_RPC_ERRORS.INVALID_PARAMS);
+    });
+  });
+
+  describe("tools/call - check_egress_url", () => {
+    it("exposes schema for check_egress_url", () => {
+      const tool = MCP_TOOLS.find((t) => t.name === "check_egress_url");
+      expect(tool).toBeDefined();
+      expect(tool?.inputSchema.properties).toHaveProperty("url");
+      expect(tool?.inputSchema.properties).toHaveProperty("urls");
+      expect(tool?.inputSchema.properties).toHaveProperty("allowedSchemes");
+      expect(tool?.inputSchema.properties).toHaveProperty("requireHttps");
+      expect(tool?.inputSchema.properties).toHaveProperty("allowedDomains");
+      expect(tool?.inputSchema.properties).toHaveProperty("blockedDomains");
+      expect(tool?.inputSchema.properties).toHaveProperty("allowedPorts");
+      expect(tool?.inputSchema.properties).toHaveProperty("blockedPorts");
+    });
+
+    it("allows safe public URLs matching allowlist and blocks SSRF metadata/obfuscated/scheme/confusion URLs", async () => {
+      const server = new AgentGuardMcpServer();
+
+      const safeRes = JSON.parse(
+        (await server.processLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1001,
+            method: "tools/call",
+            params: {
+              name: "check_egress_url",
+              arguments: {
+                url: "https://api.example.com/v1/status",
+                allowedDomains: ["*.example.com"],
+                allowedPorts: [443],
+                requireHttps: true,
+              },
+            },
+          }),
+        ))!,
+      );
+      const safeData = JSON.parse(safeRes.result.content[0].text);
+      expect(safeData.ok).toBe(true);
+      expect(safeData.action).toBe("allow");
+      expect(safeData.violations).toEqual([]);
+
+      const ssrfRes = JSON.parse(
+        (await server.processLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1002,
+            method: "tools/call",
+            params: {
+              name: "check_egress_url",
+              arguments: {
+                url: "https://allowed.com\\@169.254.169.254/latest/meta-data/",
+                allowedDomains: ["allowed.com"],
+              },
+            },
+          }),
+        ))!,
+      );
+      const ssrfData = JSON.parse(ssrfRes.result.content[0].text);
+      expect(ssrfData.ok).toBe(false);
+      expect(ssrfData.blocked).toBe(true);
+      const ssrfCodes = ssrfData.violations.map((v: any) => v.code);
+      expect(ssrfCodes).toContain("NET001");
+      expect(ssrfCodes).toContain("NET004");
+      expect(ssrfCodes).toContain("NET005");
+    });
+
+    it("supports batch URL auditing and returns INVALID_PARAMS on invalid inputs", async () => {
+      const server = new AgentGuardMcpServer();
+
+      const batchRes = JSON.parse(
+        (await server.processLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1003,
+            method: "tools/call",
+            params: {
+              name: "check_egress_url",
+              arguments: {
+                urls: [
+                  "https://docs.example.com/api",
+                  "http://[::ffff:127.0.0.1]/admin",
+                  "gopher://127.0.0.1:6379/_INFO",
+                ],
+                allowedDomains: ["*.example.com"],
+              },
+            },
+          }),
+        ))!,
+      );
+      const batchData = JSON.parse(batchRes.result.content[0].text);
+      expect(batchData.ok).toBe(false);
+      expect(batchData.totalUrls).toBe(3);
+      expect(batchData.allowedCount).toBe(1);
+      expect(batchData.blockedCount).toBe(2);
+
+      const missingUrl = JSON.parse(
+        (await server.processLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1010,
+            method: "tools/call",
+            params: { name: "check_egress_url", arguments: {} },
+          }),
+        ))!,
+      );
+      expect(missingUrl.error.code).toBe(JSON_RPC_ERRORS.INVALID_PARAMS);
+
+      const badPort = JSON.parse(
+        (await server.processLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1011,
+            method: "tools/call",
+            params: {
+              name: "check_egress_url",
+              arguments: { url: "https://example.com", allowedPorts: [99999] },
+            },
+          }),
+        ))!,
+      );
+      expect(badPort.error.code).toBe(JSON_RPC_ERRORS.INVALID_PARAMS);
     });
   });
 });

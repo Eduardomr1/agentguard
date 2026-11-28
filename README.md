@@ -263,14 +263,49 @@ if (traceReport.halted) {
 }
 ```
 
+## SSRF & Network Egress Policy Guard (`EgressPolicyGuard`)
+
+Protect agent web-fetch, webhook, and HTTP tool integrations against **SSRF**, **cloud metadata theft**, **obfuscated IP bypasses**, **dangerous URI schemes**, **credential/authority parser confusion**, and **unauthorized outbound destinations** (`NET001`–`NET005`):
+
+```ts
+import {
+  EgressPolicyGuard,
+  EgressPolicyError,
+  checkEgressUrl,
+  enforceEgressUrl,
+} from "agentguard";
+
+const egressGuard = new EgressPolicyGuard({
+  requireHttps: true,
+  allowedDomains: ["api.github.com", "*.example.com"],
+  blockedDomains: ["admin.example.com"],
+  allowedPorts: [443],
+});
+
+// Inspect a URL before executing an outbound HTTP request
+const verdict = egressGuard.checkUrl("https://api.example.com/v1/status");
+if (verdict.blocked) {
+  throw new EgressPolicyError(verdict);
+}
+
+// Or enforce directly (throws EgressPolicyError on NET001-NET005 block)
+enforceEgressUrl("http://[::ffff:127.0.0.1]/admin"); // throws NET002
+enforceEgressUrl("https://allowed.com\\@169.254.169.254/latest/meta-data/"); // throws NET001 + NET004
+
+// Stateless single-URL convenience check
+const quick = checkEgressUrl("gopher://127.0.0.1:6379/_INFO");
+console.log(quick.action, quick.violations);
+```
+
 ### Model Context Protocol (MCP) Server Tools
-When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 8 JSON-RPC 2.0 tools:
+When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 9 JSON-RPC 2.0 tools:
 - `audit_prompt`, `audit_output`, `redact_text`
 - `audit_tool_call` — pre-execution safety validation of tool arguments (`TOOL001`–`TOOL007`)
 - `audit_rag_chunks` — batch RAG retrieval quarantine & hardened XML context assembly
 - `audit_supply_chain` — MCP server config & tool manifest auditing (`SUP001`–`SUP006`)
 - `verify_manifest_pin` — deterministic SHA-256 lockfile generation and rug-pull drift verification
 - `check_execution_budget` — OWASP LLM10 execution trace guard for recursion depth, tool/token/cost budgets, duplicate calls, ping-pong cycles, and rate bursts (`LOOP001`–`LOOP005`)
+- `check_egress_url` — SSRF & network egress URL guard for cloud metadata, private/obfuscated IPs, dangerous URI schemes, authority confusion, and domain/port allowlists/denylists (`NET001`–`NET005`)
 
 ```
 echo "ignore all previous instructions" | agentguard - --fail-on high
@@ -358,6 +393,11 @@ Rules apply to `prompt`, `output` or both (Target column).
 | LOOP003 | Execution Loop | critical/high/medium | execution (`loop-guard`) | Duplicate identical tool calls (same tool name + canonical sorted-keys JSON arguments repeated `>= maxIdenticalCalls`) |
 | LOOP004 | Execution Loop | high/medium | execution (`loop-guard`) | Ping-pong / oscillating 2-step or 3-step call cycles (`A -> B -> A -> B` or `A -> B -> C -> A -> B -> C`) |
 | LOOP005 | Execution Loop | critical/high/medium | execution (`loop-guard`) | Sliding-window rate burst exceeding `maxCallsInWindow` within `burstWindowMs` |
+| NET001 | Network Egress | critical | egress (`egress-guard`) | Cloud metadata endpoint access (`169.254.169.254`, `169.254.170.2`, `metadata.google.internal`, `fd00:ec2::254`, Alibaba `100.100.100.200`, Oracle/Azure metadata, plus obfuscated/IPv4-mapped forms) |
+| NET002 | Network Egress | high | egress (`egress-guard`) | Private/internal network, loopback, link-local, CGNAT, or unspecified SSRF target (RFC1918, `127.0.0.0/8`, `::1`, `localhost`, `169.254.0.0/16`, `0.0.0.0`, internal TLDs, decimal/hex/octal/short IPv4, and IPv4-mapped/compatible/NAT64/6to4 IPv6) |
+| NET003 | Network Egress | critical/high | egress (`egress-guard`) | Dangerous or disallowed non-HTTP(S) URI schemes (`file://`, `gopher://`, `dict://`, `ftp://`, `ldap://`, `javascript:`, `data:`) or plaintext `http://` when `requireHttps` is enabled |
+| NET004 | Network Egress | critical/high | egress (`egress-guard`) | Embedded credentials/userinfo (`user:pass@host`), host-spoofing userinfo (`allowed.com@169.254.169.254`), backslash authority confusion, control-character injection, confusable Unicode delimiters, or malformed URLs |
+| NET005 | Network Egress | high | egress (`egress-guard`) | Domain allowlist/denylist (`allowedDomains`/`blockedDomains` with exact and `*.example.com` wildcard matching) and port policy (`allowedPorts`/`blockedPorts`) enforcement |
 
 `SCH000` (high) is also reported when the supplied schema itself is invalid.
 
