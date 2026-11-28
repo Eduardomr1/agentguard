@@ -1,6 +1,8 @@
 import * as readline from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { audit, exceeds } from "./engine.js";
+import { checkEgressUrl, checkEgressUrls } from "./egressGuard.js";
+import type { EgressPolicyOptions } from "./egressGuard.js";
 import { auditToolCall } from "./guard.js";
 import { analyzeExecutionTrace } from "./loopGuard.js";
 import type { ExecutionStepInput, LoopGuardOptions } from "./loopGuard.js";
@@ -381,6 +383,76 @@ export const MCP_TOOLS = [
       required: ["steps"],
     },
   },
+  {
+    name: "check_egress_url",
+    description:
+      "Evaluate an outbound URL (or batch of URLs) against SSRF and network egress policies: cloud metadata endpoints, private/loopback/obfuscated IPs, dangerous URI schemes, credential/authority confusion tricks, and domain/port allowlists/denylists (NET001-NET005)",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: {
+          type: "string",
+          description: "Single outbound URL to evaluate against SSRF and egress policy",
+        },
+        urls: {
+          type: "array",
+          items: { type: "string" },
+          description: "Batch of outbound URLs to evaluate (provide either 'url' or 'urls')",
+        },
+        allowedSchemes: {
+          type: "array",
+          items: { type: "string" },
+          description: "Permitted URI schemes (default: ['http', 'https'])",
+        },
+        requireHttps: {
+          type: "boolean",
+          description: "Require HTTPS and block plaintext HTTP (default: false)",
+        },
+        allowedDomains: {
+          type: "array",
+          items: { type: "string" },
+          description: "Exact or wildcard domain allowlist (e.g. ['api.github.com', '*.example.com'])",
+        },
+        blockedDomains: {
+          type: "array",
+          items: { type: "string" },
+          description: "Exact or wildcard domain denylist (takes precedence over allowedDomains)",
+        },
+        allowedPorts: {
+          type: "array",
+          items: { type: "number" },
+          description: "Permitted destination ports (1-65535)",
+        },
+        blockedPorts: {
+          type: "array",
+          items: { type: "number" },
+          description: "Explicitly blocked destination ports (1-65535)",
+        },
+        allowedIps: {
+          type: "array",
+          items: { type: "string" },
+          description: "Explicitly allowlisted canonical IPv4/IPv6 addresses exempted from NET002",
+        },
+        blockCloudMetadata: {
+          type: "boolean",
+          description: "Block cloud metadata endpoints (NET001, default: true)",
+        },
+        blockPrivateNetworks: {
+          type: "boolean",
+          description: "Block private, loopback, link-local, and obfuscated IPs (NET002, default: true)",
+        },
+        blockCredentialsAndConfusion: {
+          type: "boolean",
+          description: "Block embedded credentials and URL parser-confusion tricks (NET004, default: true)",
+        },
+        failOn: {
+          type: "string",
+          enum: ["low", "medium", "high", "critical"],
+          description: "Minimum severity triggering a 'block' action (default: high)",
+        },
+      },
+    },
+  },
 ];
 
 export class AgentGuardMcpServer {
@@ -702,6 +774,10 @@ export class AgentGuardMcpServer {
       return this.handleCheckExecutionBudget(args);
     }
 
+    if (name === "check_egress_url") {
+      return this.handleCheckEgressUrl(args);
+    }
+
     if (typeof args.text !== "string") {
       throw {
         code: JSON_RPC_ERRORS.INVALID_PARAMS,
@@ -899,6 +975,122 @@ export class AgentGuardMcpServer {
       throw {
         code: JSON_RPC_ERRORS.INVALID_PARAMS,
         message: err?.message || "Invalid parameters for check_execution_budget",
+      };
+    }
+  }
+
+  private handleCheckEgressUrl(
+    args: any,
+  ): { content: Array<{ type: "text"; text: string }> } {
+    const hasUrl = args.url !== undefined;
+    const hasUrls = args.urls !== undefined;
+
+    if (!hasUrl && !hasUrls) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Either 'url' (string) or 'urls' (string[]) is required for check_egress_url",
+      };
+    }
+    if (hasUrl && typeof args.url !== "string") {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'url' must be a string for check_egress_url",
+      };
+    }
+    if (
+      hasUrls &&
+      (!Array.isArray(args.urls) || !args.urls.every((u: unknown) => typeof u === "string"))
+    ) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'urls' must be an array of strings for check_egress_url",
+      };
+    }
+
+    const stringArrayKeys = [
+      "allowedSchemes",
+      "allowedDomains",
+      "blockedDomains",
+      "allowedIps",
+    ] as const;
+
+    const egressOptions: Record<string, unknown> = {};
+    for (const key of stringArrayKeys) {
+      if (args[key] !== undefined) {
+        if (
+          !Array.isArray(args[key]) ||
+          !args[key].every((v: unknown) => typeof v === "string")
+        ) {
+          throw {
+            code: JSON_RPC_ERRORS.INVALID_PARAMS,
+            message: `Tool argument '${key}' must be an array of strings`,
+          };
+        }
+        egressOptions[key] = args[key];
+      }
+    }
+
+    const numberArrayKeys = ["allowedPorts", "blockedPorts"] as const;
+    for (const key of numberArrayKeys) {
+      if (args[key] !== undefined) {
+        if (
+          !Array.isArray(args[key]) ||
+          !args[key].every((v: unknown) => typeof v === "number" && Number.isFinite(v))
+        ) {
+          throw {
+            code: JSON_RPC_ERRORS.INVALID_PARAMS,
+            message: `Tool argument '${key}' must be an array of port numbers`,
+          };
+        }
+        egressOptions[key] = args[key];
+      }
+    }
+
+    const booleanKeys = [
+      "requireHttps",
+      "blockCloudMetadata",
+      "blockPrivateNetworks",
+      "blockCredentialsAndConfusion",
+    ] as const;
+    for (const key of booleanKeys) {
+      if (args[key] !== undefined) {
+        if (typeof args[key] !== "boolean") {
+          throw {
+            code: JSON_RPC_ERRORS.INVALID_PARAMS,
+            message: `Tool argument '${key}' must be a boolean`,
+          };
+        }
+        egressOptions[key] = args[key];
+      }
+    }
+
+    if (args.failOn !== undefined) {
+      const validSeverities = ["low", "medium", "high", "critical"];
+      if (typeof args.failOn !== "string" || !validSeverities.includes(args.failOn)) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: "Tool argument 'failOn' must be 'low', 'medium', 'high', or 'critical'",
+        };
+      }
+      egressOptions.failOn = args.failOn;
+    }
+
+    try {
+      const report = hasUrls
+        ? checkEgressUrls(args.urls as string[], egressOptions as EgressPolicyOptions)
+        : checkEgressUrl(args.url as string, egressOptions as EgressPolicyOptions);
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(report),
+          },
+        ],
+      };
+    } catch (err: any) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: err?.message || "Invalid parameters for check_egress_url",
       };
     }
   }
