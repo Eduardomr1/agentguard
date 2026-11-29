@@ -48,3 +48,4 @@ export * from "./manifestPinning.js";
 export * from "./supplyChainGuard.js";
 export * from "./loopGuard.js";
 export * from "./egressGuard.js";
+export * from "./jsonSanitizer.js";
