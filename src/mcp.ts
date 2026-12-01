@@ -1,6 +1,8 @@
 import * as readline from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { audit, exceeds } from "./engine.js";
+import { verifyAgentDelegation } from "./delegationGuard.js";
+import type { DelegationGuardOptions, DelegationRequest, SignedDelegationToken } from "./delegationGuard.js";
 import { checkEgressUrl, checkEgressUrls } from "./egressGuard.js";
 import type { EgressPolicyOptions } from "./egressGuard.js";
 import { auditToolCall } from "./guard.js";
@@ -453,6 +455,85 @@ export const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: "verify_agent_delegation",
+    description:
+      "Verify a multi-agent delegation handoff for scope attenuation (DEL001), hop ceiling and cycle detection (DEL002), confused-deputy payload smuggling in task/instruction text (DEL003), and HMAC-SHA256 capability token integrity & expiration (DEL004)",
+    inputSchema: {
+      type: "object",
+      properties: {
+        parentAgent: {
+          type: "string",
+          description: "Delegating parent agent identifier",
+        },
+        childAgent: {
+          type: "string",
+          description: "Receiving child agent identifier",
+        },
+        parentScopes: {
+          type: "array",
+          items: { type: "string" },
+          description: "Capability scopes held by the parent agent",
+        },
+        childScopes: {
+          type: "array",
+          items: { type: "string" },
+          description: "Capability scopes requested for the child agent",
+        },
+        task: {
+          type: "string",
+          description: "Inter-agent handoff task or instruction text to inspect for confused-deputy smuggling",
+        },
+        instruction: {
+          type: "string",
+          description: "Optional alias for 'task' handoff instruction text",
+        },
+        hopCount: {
+          type: "number",
+          description: "Current delegation hop count",
+        },
+        delegationChain: {
+          type: "array",
+          items: { type: "string" },
+          description: "Ordered list of agent identifiers in the delegation ancestry chain",
+        },
+        token: {
+          type: ["string", "object"],
+          description: "Optional signed HMAC-SHA256 delegation capability token (agdel.v1.... or SignedDelegationToken)",
+        },
+        secretKey: {
+          type: "string",
+          description: "Secret key used to verify the delegation capability token",
+        },
+        maxHops: {
+          type: "number",
+          description: "Maximum permitted delegation hops (default: 3)",
+        },
+        requireToken: {
+          type: "boolean",
+          description: "Require a valid signed capability token (default: false)",
+        },
+        requireStrictReduction: {
+          type: "boolean",
+          description: "Require childScopes to drop at least one capability from parentScopes (default: false)",
+        },
+        allowWildcardParent: {
+          type: "boolean",
+          description: "Allow wildcard parent scopes such as '*' or 'fs:*' (default: true)",
+        },
+        nowMs: {
+          type: "number",
+          description: "Optional epoch ms timestamp override for deterministic token expiration checks",
+        },
+        failOn: {
+          type: "string",
+          enum: ["low", "medium", "high", "critical"],
+          description: "Minimum severity triggering a 'block' action (default: high)",
+        },
+      },
+      required: ["parentAgent", "childAgent", "parentScopes", "childScopes"],
+    },
+  },
 ];
 
 export class AgentGuardMcpServer {
@@ -778,6 +859,10 @@ export class AgentGuardMcpServer {
       return this.handleCheckEgressUrl(args);
     }
 
+    if (name === "verify_agent_delegation") {
+      return this.handleVerifyAgentDelegation(args);
+    }
+
     if (typeof args.text !== "string") {
       throw {
         code: JSON_RPC_ERRORS.INVALID_PARAMS,
@@ -1091,6 +1176,158 @@ export class AgentGuardMcpServer {
       throw {
         code: JSON_RPC_ERRORS.INVALID_PARAMS,
         message: err?.message || "Invalid parameters for check_egress_url",
+      };
+    }
+  }
+
+  private handleVerifyAgentDelegation(
+    args: any,
+  ): { content: Array<{ type: "text"; text: string }> } {
+    if (typeof args.parentAgent !== "string" || args.parentAgent.trim().length === 0) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'parentAgent' must be a non-empty string for verify_agent_delegation",
+      };
+    }
+    if (typeof args.childAgent !== "string" || args.childAgent.trim().length === 0) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'childAgent' must be a non-empty string for verify_agent_delegation",
+      };
+    }
+    if (
+      !Array.isArray(args.parentScopes) ||
+      !args.parentScopes.every((s: unknown) => typeof s === "string")
+    ) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'parentScopes' must be an array of strings for verify_agent_delegation",
+      };
+    }
+    if (
+      !Array.isArray(args.childScopes) ||
+      !args.childScopes.every((s: unknown) => typeof s === "string")
+    ) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'childScopes' must be an array of strings for verify_agent_delegation",
+      };
+    }
+
+    if (args.task !== undefined && typeof args.task !== "string") {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'task' must be a string",
+      };
+    }
+    if (args.instruction !== undefined && typeof args.instruction !== "string") {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'instruction' must be a string",
+      };
+    }
+    if (
+      args.delegationChain !== undefined &&
+      (!Array.isArray(args.delegationChain) ||
+        !args.delegationChain.every((s: unknown) => typeof s === "string"))
+    ) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'delegationChain' must be an array of strings",
+      };
+    }
+
+    for (const numKey of ["hopCount", "maxHops", "nowMs"] as const) {
+      if (
+        args[numKey] !== undefined &&
+        (typeof args[numKey] !== "number" || !Number.isFinite(args[numKey]))
+      ) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: `Tool argument '${numKey}' must be a finite number`,
+        };
+      }
+    }
+
+    for (const boolKey of ["requireToken", "requireStrictReduction", "allowWildcardParent"] as const) {
+      if (args[boolKey] !== undefined && typeof args[boolKey] !== "boolean") {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: `Tool argument '${boolKey}' must be a boolean`,
+        };
+      }
+    }
+
+    if (args.secretKey !== undefined && typeof args.secretKey !== "string") {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'secretKey' must be a string",
+      };
+    }
+
+    if (
+      args.token !== undefined &&
+      typeof args.token !== "string" &&
+      (typeof args.token !== "object" || args.token === null || Array.isArray(args.token))
+    ) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'token' must be a token string or SignedDelegationToken object",
+      };
+    }
+
+    if (args.failOn !== undefined) {
+      const validSeverities = ["low", "medium", "high", "critical"];
+      if (typeof args.failOn !== "string" || !validSeverities.includes(args.failOn)) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: "Tool argument 'failOn' must be 'low', 'medium', 'high', or 'critical'",
+        };
+      }
+    }
+
+    const request: DelegationRequest = {
+      parentAgent: args.parentAgent,
+      childAgent: args.childAgent,
+      parentScopes: args.parentScopes,
+      childScopes: args.childScopes,
+      ...(args.task !== undefined ? { task: args.task } : {}),
+      ...(args.instruction !== undefined ? { instruction: args.instruction } : {}),
+      ...(args.hopCount !== undefined ? { hopCount: args.hopCount } : {}),
+      ...(args.delegationChain !== undefined ? { delegationChain: args.delegationChain } : {}),
+      ...(args.token !== undefined
+        ? { token: args.token as string | SignedDelegationToken }
+        : {}),
+      ...(args.nowMs !== undefined ? { nowMs: args.nowMs } : {}),
+    };
+
+    const guardOptions: DelegationGuardOptions = {
+      ...(args.maxHops !== undefined ? { maxHops: args.maxHops } : {}),
+      ...(args.secretKey !== undefined ? { secretKey: args.secretKey } : {}),
+      ...(args.requireToken !== undefined ? { requireToken: args.requireToken } : {}),
+      ...(args.requireStrictReduction !== undefined
+        ? { requireStrictReduction: args.requireStrictReduction }
+        : {}),
+      ...(args.allowWildcardParent !== undefined
+        ? { allowWildcardParent: args.allowWildcardParent }
+        : {}),
+      ...(args.failOn !== undefined ? { failOn: args.failOn as Severity } : {}),
+    };
+
+    try {
+      const verdict = verifyAgentDelegation(request, guardOptions);
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(verdict),
+          },
+        ],
+      };
+    } catch (err: any) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: err?.message || "Invalid parameters for verify_agent_delegation",
       };
     }
   }
