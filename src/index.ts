@@ -49,3 +49,4 @@ export * from "./supplyChainGuard.js";
 export * from "./loopGuard.js";
 export * from "./egressGuard.js";
 export * from "./jsonSanitizer.js";
+export * from "./delegationGuard.js";
