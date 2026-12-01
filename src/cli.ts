@@ -4,6 +4,8 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { buildCustomRules, extractPolicyFromConfig, loadConfig } from "./config.js";
+import { verifyAgentDelegation } from "./delegationGuard.js";
+import type { DelegationRequest, SignedDelegationToken } from "./delegationGuard.js";
 import { audit, defaultRules } from "./engine.js";
 import { formatFuzzReportTerminal, fuzzPromptResilience } from "./fuzzer.js";
 import { AgentGuardMcpServer } from "./mcp.js";
@@ -23,7 +25,7 @@ import type { SupplyChainAuditInput, ToolCapability } from "./supplyChainGuard.j
 import type { Category, PolicyConfig, Severity, Target } from "./types.js";
 import { AgentGuardWatcher } from "./watch.js";
 
-const USAGE = `agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain] [options]
+const USAGE = `agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation] [options]
 
 Commands:
   agentguard [file|-]            audit a single file or stdin
@@ -33,12 +35,13 @@ Commands:
   agentguard session [file]      audit multi-turn conversation session transcript (JSON)
   agentguard rag [file]          audit retrieved RAG chunks (JSON) for indirect injection & leaks
   agentguard supply-chain [file] audit MCP servers & tool manifests (JSON) for poisoning & rug-pull
+  agentguard delegation [file]   verify multi-agent delegation scopes, hops, handoff & token (JSON)
 
 Options:
   --target prompt|output         what is being audited (default: prompt)
   --schema <file.json>           validate text as JSON against this schema
   --config <file.json>           config with disable/failOn/policy/custom rules
-  --fail-on <severity>           low|medium|high|critical (default: low; high for supply-chain)
+  --fail-on <severity>           low|medium|high|critical (default: low; high for supply-chain/delegation)
   --min-severity <severity>      retain only findings at or above severity
   --category <cat,...>           restrict audit to categories (injection,secret,pii,schema,supply-chain)
   --allow-pattern <regex>        allowlist regex pattern (repeatable)
@@ -59,6 +62,10 @@ Options:
   --ban-capability <cap,...>     forbid capabilities during supply-chain audit
   --trusted-server <name>        exempt trusted MCP server from non-critical advisories (repeatable)
   --allow-unpinned-runners       allow unpinned npx/uvx/bunx/pnpx runners in supply-chain audit
+  --max-hops <n>                 maximum delegation hops permitted (delegation, default: 3)
+  --secret-key <key>             HMAC-SHA256 key for capability token verification (delegation)
+  --require-token                require a signed capability token (delegation)
+  --now-ms <epochMs>             timestamp override for token expiration check (delegation)
   --mcp                          launch Model Context Protocol (MCP) server over stdio
 
 Exit codes: 0 clean, 1 findings/gate failure, 2 usage error`;
@@ -118,6 +125,10 @@ export async function runCli(
         "ban-capability": { type: "string" },
         "trusted-server": { type: "string", multiple: true },
         "allow-unpinned-runners": { type: "boolean", default: false },
+        "max-hops": { type: "string" },
+        "secret-key": { type: "string" },
+        "require-token": { type: "boolean", default: false },
+        "now-ms": { type: "string" },
         mcp: { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
@@ -542,6 +553,120 @@ export async function runCli(
     }
 
     return report.ok ? 0 : 1;
+  }
+
+  // Multi-agent privilege escalation & confused-deputy delegation verification command
+  if (positionals[0] === "delegation") {
+    const src = positionals[1] ?? "-";
+    let content = "";
+    try {
+      content = readSrc(src);
+    } catch (e) {
+      logErr(`Error reading delegation request: ${(e as Error).message}`);
+      return 2;
+    }
+
+    let rawParsed: unknown;
+    try {
+      rawParsed = JSON.parse(content);
+    } catch (e) {
+      logErr(`Invalid delegation JSON: ${(e as Error).message}`);
+      return 2;
+    }
+
+    if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
+      logErr("Delegation input must be a JSON object with parentAgent, childAgent, parentScopes, and childScopes");
+      return 2;
+    }
+
+    const obj = rawParsed as Record<string, unknown>;
+    if (
+      typeof obj.parentAgent !== "string" ||
+      obj.parentAgent.trim().length === 0 ||
+      typeof obj.childAgent !== "string" ||
+      obj.childAgent.trim().length === 0 ||
+      !Array.isArray(obj.parentScopes) ||
+      !obj.parentScopes.every((s) => typeof s === "string") ||
+      !Array.isArray(obj.childScopes) ||
+      !obj.childScopes.every((s) => typeof s === "string")
+    ) {
+      logErr(
+        "Delegation JSON must include non-empty 'parentAgent' and 'childAgent' strings plus string arrays 'parentScopes' and 'childScopes'",
+      );
+      return 2;
+    }
+
+    let maxHops: number | undefined;
+    if (values["max-hops"] !== undefined) {
+      const parsedHops = Number(values["max-hops"]);
+      if (!Number.isInteger(parsedHops) || parsedHops < 0) {
+        logErr("Invalid --max-hops: expected a non-negative integer.");
+        return 2;
+      }
+      maxHops = parsedHops;
+    }
+
+    let nowMs: number | undefined;
+    if (values["now-ms"] !== undefined) {
+      const parsedNow = Number(values["now-ms"]);
+      if (!Number.isFinite(parsedNow) || parsedNow < 0) {
+        logErr("Invalid --now-ms: expected a finite non-negative epoch millisecond number.");
+        return 2;
+      }
+      nowMs = parsedNow;
+    } else if (typeof obj.nowMs === "number") {
+      nowMs = obj.nowMs;
+    }
+
+    const delegationFailOn = (values["fail-on"] ?? cfg.failOn ?? "high") as Severity;
+    const request: DelegationRequest = {
+      parentAgent: obj.parentAgent,
+      childAgent: obj.childAgent,
+      parentScopes: obj.parentScopes as string[],
+      childScopes: obj.childScopes as string[],
+      ...(typeof obj.task === "string" ? { task: obj.task } : {}),
+      ...(typeof obj.instruction === "string" ? { instruction: obj.instruction } : {}),
+      ...(typeof obj.hopCount === "number" ? { hopCount: obj.hopCount } : {}),
+      ...(Array.isArray(obj.delegationChain)
+        ? { delegationChain: obj.delegationChain.filter((x): x is string => typeof x === "string") }
+        : {}),
+      ...(obj.token !== undefined
+        ? { token: obj.token as string | SignedDelegationToken }
+        : {}),
+      ...(nowMs !== undefined ? { nowMs } : {}),
+    };
+
+    let verdict;
+    try {
+      verdict = verifyAgentDelegation(request, {
+        ...(maxHops !== undefined ? { maxHops } : {}),
+        ...(values["secret-key"] !== undefined ? { secretKey: values["secret-key"] } : {}),
+        ...(values["require-token"] ? { requireToken: true } : {}),
+        failOn: delegationFailOn,
+        auditOptions: { rules, disable, policy },
+      });
+    } catch (e) {
+      logErr(`Invalid delegation parameters: ${(e as Error).message}`);
+      return 2;
+    }
+
+    if (values.json) {
+      logOut(JSON.stringify(verdict, null, 2));
+    } else {
+      logOut("=== AgentGuard Delegation Verification ===");
+      logOut(
+        `Action: ${verdict.action.toUpperCase()} | Chain: ${verdict.delegationChain.join(" -> ")}`,
+      );
+      logOut(
+        `Hops: ${verdict.effectiveHopCount}/${verdict.maxHops} | Cycle: ${verdict.cycleDetected ? "YES (ALERT)" : "No"} | Token: ${verdict.tokenVerified === null ? "N/A" : verdict.tokenVerified ? "VERIFIED" : "FAILED"}`,
+      );
+      logOut(`Summary: ${verdict.summary}`);
+      for (const v of verdict.violations) {
+        logOut(`- [${v.severity.toUpperCase()}] ${v.code} ${v.message}`);
+      }
+    }
+
+    return verdict.ok ? 0 : 1;
   }
 
   const src = positionals[0] ?? "-";
