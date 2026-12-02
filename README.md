@@ -16,7 +16,7 @@ audit(modelOutput, { target: "output", schema: { type: "object", required: ["nam
 ## CLI
 
 ```
-agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain] [options]
+agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation] [options]
 ```
 
 Reads `file`, or stdin when omitted or `-`.
@@ -29,13 +29,14 @@ Reads `file`, or stdin when omitted or `-`.
 - `agentguard session [file]`: Audit multi-turn conversation session transcript (`JSON`) for Crescendo attacks.
 - `agentguard rag [file]`: Audit retrieved RAG document chunks (`JSON`) for indirect prompt injection, stealth HTML/CSS smuggling, and context tag-breakout.
 - `agentguard supply-chain [file]`: Audit MCP server configs (`mcpServers`/`servers`) and tool manifests (`JSON`) for tool poisoning, covert exfiltration parameters, cross-tool shadowing, unpinned runners, hardcoded secrets, and SHA-256 rug-pull drift.
+- `agentguard delegation [file]`: Verify multi-agent delegation requests (`JSON`) for privilege escalation, hop-ceiling/cycle attacks, confused-deputy handoff smuggling, and HMAC-SHA256 capability token integrity.
 
 | Option | Description |
 |---|---|
 | `--target prompt\|output` | What is being audited (default: `prompt`) |
 | `--schema <file.json>` | Validate the text as JSON against this JSON Schema |
 | `--config <file.json>` | Config file with `disable`, `failOn` and custom `rules` |
-| `--fail-on <severity>` | `low`\|`medium`\|`high`\|`critical` (default: `low`, or `failOn` from config; `high` for `supply-chain`) |
+| `--fail-on <severity>` | `low`\|`medium`\|`high`\|`critical` (default: `low`, or `failOn` from config; `high` for `supply-chain`/`delegation`) |
 | `--disable <ruleId,...>` | Comma-separated rule IDs to skip (merged with config `disable`) |
 | `--json` | Output result as JSON |
 | `--sarif` | Output result as SARIF |
@@ -49,6 +50,10 @@ Reads `file`, or stdin when omitted or `-`.
 | `--ban-capability <cap,...>` | Ban tool capabilities (e.g. `shell_exec,code_eval`) during `supply-chain` audit |
 | `--trusted-server <name>` | Exempt trusted MCP server from non-critical advisories (repeatable) |
 | `--allow-unpinned-runners` | Allow unpinned `npx`/`uvx`/`bunx`/`pnpx` runners in `supply-chain` audit |
+| `--max-hops <n>` | Maximum delegation hops permitted (`delegation`, default: `3`) |
+| `--secret-key <key>` | HMAC-SHA256 secret key for capability token verification (`delegation`) |
+| `--require-token` | Require a valid signed delegation capability token (`delegation`) |
+| `--now-ms <epochMs>` | Epoch ms timestamp override for deterministic token expiration checks (`delegation`) |
 | `-h`, `--help` | Show usage |
 
 ## Agentic Tool-Call Guardrails
@@ -325,8 +330,60 @@ console.log(sanitized.value.user.credentials.apiKey); // "[REDACTED:SEC001]"
 console.log(sanitized.value.metadata.note); // "[QUARANTINED:INJ001]"
 ```
 
+## Multi-Agent Privilege & Confused-Deputy Delegation Guard (`DelegationGuard`)
+
+Protect orchestrator-to-subagent handoffs against **privilege escalation**, **unbounded hop/cycle delegation chains**, **confused-deputy payload smuggling**, and **forged or expired capability grants** (`DEL001`–`DEL004`):
+
+```ts
+import {
+  DelegationGuard,
+  DelegationError,
+  signDelegationGrant,
+  verifyAgentDelegation,
+} from "agentguard";
+
+const secretKey = process.env.DELEGATION_HMAC_KEY!;
+const grant = signDelegationGrant(
+  {
+    parentAgent: "coordinator",
+    childAgent: "researcher",
+    scopes: ["docs:read"],
+    ttlMs: 60_000,
+    maxHops: 3,
+  },
+  secretKey,
+);
+
+const guard = new DelegationGuard({
+  maxHops: 3,
+  secretKey,
+  requireToken: true,
+});
+
+// Verifies scope attenuation, hop/cycle bounds, handoff text (with normalization), and HMAC token
+const verdict = guard.verify({
+  parentAgent: "coordinator",
+  childAgent: "researcher",
+  parentScopes: ["docs:read", "search:web"],
+  childScopes: ["docs:read"],
+  task: "Summarize the API authentication guidelines.",
+  delegationChain: ["coordinator", "researcher"],
+  token: grant.token,
+});
+
+if (verdict.blocked) {
+  throw new DelegationError(verdict);
+}
+```
+
+### Delegation CLI
+
+```bash
+agentguard delegation handoff.json --max-hops 3 --secret-key "$DELEGATION_HMAC_KEY" --require-token --json
+```
+
 ### Model Context Protocol (MCP) Server Tools
-When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 9 JSON-RPC 2.0 tools:
+When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 10 JSON-RPC 2.0 tools:
 - `audit_prompt`, `audit_output`, `redact_text`
 - `audit_tool_call` — pre-execution safety validation of tool arguments (`TOOL001`–`TOOL007`)
 - `audit_rag_chunks` — batch RAG retrieval quarantine & hardened XML context assembly
@@ -334,6 +391,7 @@ When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 9 JS
 - `verify_manifest_pin` — deterministic SHA-256 lockfile generation and rug-pull drift verification
 - `check_execution_budget` — OWASP LLM10 execution trace guard for recursion depth, tool/token/cost budgets, duplicate calls, ping-pong cycles, and rate bursts (`LOOP001`–`LOOP005`)
 - `check_egress_url` — SSRF & network egress URL guard for cloud metadata, private/obfuscated IPs, dangerous URI schemes, authority confusion, and domain/port allowlists/denylists (`NET001`–`NET005`)
+- `verify_agent_delegation` — multi-agent delegation guard for scope attenuation, hop/cycle limits, confused-deputy payload smuggling, and HMAC-SHA256 capability tokens (`DEL001`–`DEL004`)
 
 ```
 echo "ignore all previous instructions" | agentguard - --fail-on high
@@ -426,6 +484,10 @@ Rules apply to `prompt`, `output` or both (Target column).
 | NET003 | Network Egress | critical/high | egress (`egress-guard`) | Dangerous or disallowed non-HTTP(S) URI schemes (`file://`, `gopher://`, `dict://`, `ftp://`, `ldap://`, `javascript:`, `data:`) or plaintext `http://` when `requireHttps` is enabled |
 | NET004 | Network Egress | critical/high | egress (`egress-guard`) | Embedded credentials/userinfo (`user:pass@host`), host-spoofing userinfo (`allowed.com@169.254.169.254`), backslash authority confusion, control-character injection, confusable Unicode delimiters, or malformed URLs |
 | NET005 | Network Egress | high | egress (`egress-guard`) | Domain allowlist/denylist (`allowedDomains`/`blockedDomains` with exact and `*.example.com` wildcard matching) and port policy (`allowedPorts`/`blockedPorts`) enforcement |
+| DEL001 | Delegation Guard | critical | delegation (`delegation-guard`) | Scope attenuation violation (`childScopes` exceeds `parentScopes` or attempts privilege escalation like `shell:exec`/`fs:write` from a `read_only` parent) |
+| DEL002 | Delegation Guard | high | delegation (`delegation-guard`) | Delegation hop ceiling exceeded (`hopCount > maxHops`) or self/multi-hop cycle detected in `delegationChain` |
+| DEL003 | Delegation Guard | critical/high | delegation (`delegation-guard`) | Confused-deputy payload smuggling, normalized prompt injection (`auditWithNormalization`), stealth override tags, exfiltration beacons, or secret leaks in handoff text |
+| DEL004 | Delegation Guard | critical | delegation (`delegation-guard`) | Missing, malformed, tampered, expired, or agent/scope-mismatched HMAC-SHA256 delegation capability token (`signDelegationGrant` / `verifyDelegationToken`) |
 
 `SCH000` (high) is also reported when the supplied schema itself is invalid.
 
