@@ -13,6 +13,14 @@ import { auditRagBatch } from "./ragGuard.js";
 import { redactText } from "./redact.js";
 import { auditSupplyChain } from "./supplyChainGuard.js";
 import type { ToolCapability } from "./supplyChainGuard.js";
+import { ALL_TOOL_OPERATION_CATEGORIES, verifyToolCall } from "./toolCallPolicyGuard.js";
+import type {
+  CapabilityMatrix,
+  SessionCapabilityTier,
+  ToolCallPolicyOptions,
+  ToolCallPolicyRequest,
+  ToolOperationCategory,
+} from "./toolCallPolicyGuard.js";
 import type { Finding, Severity } from "./types.js";
 
 export interface JsonRpcRequest {
@@ -534,6 +542,87 @@ export const MCP_TOOLS = [
       required: ["parentAgent", "childAgent", "parentScopes", "childScopes"],
     },
   },
+  {
+    name: "verify_tool_call",
+    description:
+      "Verify an agent tool call against nested JSON argument injection (TOOL001), session capability-tier policies and allow/deny overrides (TOOL002), sensitive filesystem and credential paths (TOOL003), and batch/pagination/wildcard fan-out bounds (TOOL004)",
+    inputSchema: {
+      type: "object",
+      properties: {
+        toolName: {
+          type: "string",
+          description: "Tool or function name being invoked",
+        },
+        arguments: {
+          type: ["string", "object", "array"],
+          description: "Tool arguments (object, array, or serialized JSON string)",
+        },
+        sessionTier: {
+          type: "string",
+          enum: ["untrusted", "read_only", "standard", "privileged", "admin"],
+          description: "Caller session capability tier (default: standard)",
+        },
+        toolCategory: {
+          type: "string",
+          enum: ["read", "write", "network", "exec", "admin"],
+          description: "Optional explicit operation category override for this tool call",
+        },
+        allowedTools: {
+          type: "array",
+          items: { type: "string" },
+          description: "Explicitly allowlisted tool names or wildcard patterns",
+        },
+        deniedTools: {
+          type: "array",
+          items: { type: "string" },
+          description: "Explicitly denied tool names or wildcard patterns (takes precedence over allowedTools)",
+        },
+        enforceToolAllowlist: {
+          type: "boolean",
+          description: "When true and allowedTools is non-empty, reject tools not in allowedTools (default: false)",
+        },
+        capabilityMatrix: {
+          type: "object",
+          description: "Optional custom map of session capability tiers to permitted operation categories",
+        },
+        toolCategories: {
+          type: "object",
+          description: "Optional map of tool name patterns to operation categories (read|write|network|exec|admin)",
+        },
+        defaultToolCategory: {
+          type: "string",
+          enum: ["read", "write", "network", "exec", "admin"],
+          description: "Fallback operation category for unrecognized tool names (default: write)",
+        },
+        maxBatchSize: {
+          type: "number",
+          description: "Maximum permitted array/batch length inside tool arguments (default: 100)",
+        },
+        maxPaginationLimit: {
+          type: "number",
+          description: "Maximum permitted pagination/limit cap inside tool arguments (default: 100)",
+        },
+        maxArgDepth: {
+          type: "number",
+          description: "Maximum permitted JSON argument nesting depth (default: 32)",
+        },
+        blockSensitivePaths: {
+          type: "boolean",
+          description: "Detect sensitive filesystem and credential-path arguments (TOOL003, default: true)",
+        },
+        blockWildcardFanOut: {
+          type: "boolean",
+          description: "Block root recursive globs and unbounded wildcard fan-out (TOOL004, default: true)",
+        },
+        failOn: {
+          type: "string",
+          enum: ["low", "medium", "high", "critical"],
+          description: "Minimum severity triggering a 'block' action (default: high)",
+        },
+      },
+      required: ["toolName"],
+    },
+  },
 ];
 
 export class AgentGuardMcpServer {
@@ -861,6 +950,10 @@ export class AgentGuardMcpServer {
 
     if (name === "verify_agent_delegation") {
       return this.handleVerifyAgentDelegation(args);
+    }
+
+    if (name === "verify_tool_call") {
+      return this.handleVerifyToolCall(args);
     }
 
     if (typeof args.text !== "string") {
@@ -1328,6 +1421,165 @@ export class AgentGuardMcpServer {
       throw {
         code: JSON_RPC_ERRORS.INVALID_PARAMS,
         message: err?.message || "Invalid parameters for verify_agent_delegation",
+      };
+    }
+  }
+
+  private handleVerifyToolCall(
+    args: any,
+  ): { content: Array<{ type: "text"; text: string }> } {
+    if (typeof args.toolName !== "string" || args.toolName.trim().length === 0) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'toolName' must be a non-empty string for verify_tool_call",
+      };
+    }
+
+    if (args.sessionTier !== undefined && typeof args.sessionTier !== "string") {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'sessionTier' must be a string",
+      };
+    }
+
+    const validCategories = ALL_TOOL_OPERATION_CATEGORIES as readonly string[];
+    if (
+      args.toolCategory !== undefined &&
+      (typeof args.toolCategory !== "string" || !validCategories.includes(args.toolCategory))
+    ) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: `Tool argument 'toolCategory' must be one of: ${validCategories.join(", ")}`,
+      };
+    }
+
+    if (
+      args.defaultToolCategory !== undefined &&
+      (typeof args.defaultToolCategory !== "string" ||
+        !validCategories.includes(args.defaultToolCategory))
+    ) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: `Tool argument 'defaultToolCategory' must be one of: ${validCategories.join(", ")}`,
+      };
+    }
+
+    for (const arrKey of ["allowedTools", "deniedTools"] as const) {
+      if (
+        args[arrKey] !== undefined &&
+        (!Array.isArray(args[arrKey]) || !args[arrKey].every((v: unknown) => typeof v === "string"))
+      ) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: `Tool argument '${arrKey}' must be an array of strings`,
+        };
+      }
+    }
+
+    for (const mapKey of ["capabilityMatrix", "toolCategories"] as const) {
+      if (
+        args[mapKey] !== undefined &&
+        (!args[mapKey] || typeof args[mapKey] !== "object" || Array.isArray(args[mapKey]))
+      ) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: `Tool argument '${mapKey}' must be a plain object`,
+        };
+      }
+    }
+
+    for (const numKey of ["maxBatchSize", "maxPaginationLimit", "maxArgDepth"] as const) {
+      if (
+        args[numKey] !== undefined &&
+        (typeof args[numKey] !== "number" || !Number.isFinite(args[numKey]))
+      ) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: `Tool argument '${numKey}' must be a finite number`,
+        };
+      }
+    }
+
+    for (const boolKey of [
+      "enforceToolAllowlist",
+      "blockSensitivePaths",
+      "blockWildcardFanOut",
+    ] as const) {
+      if (args[boolKey] !== undefined && typeof args[boolKey] !== "boolean") {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: `Tool argument '${boolKey}' must be a boolean`,
+        };
+      }
+    }
+
+    if (args.failOn !== undefined) {
+      const validSeverities = ["low", "medium", "high", "critical"];
+      if (typeof args.failOn !== "string" || !validSeverities.includes(args.failOn)) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: "Tool argument 'failOn' must be 'low', 'medium', 'high', or 'critical'",
+        };
+      }
+    }
+
+    const request: ToolCallPolicyRequest = {
+      toolName: args.toolName,
+      arguments: args.arguments !== undefined ? args.arguments : {},
+      ...(args.sessionTier !== undefined
+        ? { sessionTier: args.sessionTier as SessionCapabilityTier }
+        : {}),
+      ...(args.toolCategory !== undefined
+        ? { toolCategory: args.toolCategory as ToolOperationCategory }
+        : {}),
+    };
+
+    const guardOptions: ToolCallPolicyOptions = {
+      ...(args.sessionTier !== undefined
+        ? { sessionTier: args.sessionTier as SessionCapabilityTier }
+        : {}),
+      ...(args.allowedTools !== undefined ? { allowedTools: args.allowedTools } : {}),
+      ...(args.deniedTools !== undefined ? { deniedTools: args.deniedTools } : {}),
+      ...(args.enforceToolAllowlist !== undefined
+        ? { enforceToolAllowlist: args.enforceToolAllowlist }
+        : {}),
+      ...(args.capabilityMatrix !== undefined
+        ? { capabilityMatrix: args.capabilityMatrix as CapabilityMatrix }
+        : {}),
+      ...(args.toolCategories !== undefined
+        ? { toolCategories: args.toolCategories as Record<string, ToolOperationCategory> }
+        : {}),
+      ...(args.defaultToolCategory !== undefined
+        ? { defaultToolCategory: args.defaultToolCategory as ToolOperationCategory }
+        : {}),
+      ...(args.maxBatchSize !== undefined ? { maxBatchSize: args.maxBatchSize } : {}),
+      ...(args.maxPaginationLimit !== undefined
+        ? { maxPaginationLimit: args.maxPaginationLimit }
+        : {}),
+      ...(args.maxArgDepth !== undefined ? { maxArgDepth: args.maxArgDepth } : {}),
+      ...(args.blockSensitivePaths !== undefined
+        ? { blockSensitivePaths: args.blockSensitivePaths }
+        : {}),
+      ...(args.blockWildcardFanOut !== undefined
+        ? { blockWildcardFanOut: args.blockWildcardFanOut }
+        : {}),
+      ...(args.failOn !== undefined ? { failOn: args.failOn as Severity } : {}),
+    };
+
+    try {
+      const verdict = verifyToolCall(request, guardOptions);
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(verdict),
+          },
+        ],
+      };
+    } catch (err: any) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: err?.message || "Invalid parameters for verify_tool_call",
       };
     }
   }
