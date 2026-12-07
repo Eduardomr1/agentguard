@@ -85,8 +85,31 @@ export interface ToolCallPolicyOptions {
   readonly enforceToolAllowlist?: boolean;
   /** Maximum permitted JSON argument nesting depth. Default: 32. */
   readonly maxArgDepth?: number;
+  /** Maximum permitted array/batch length inside tool arguments (`TOOL004`). Default: 100. */
+  readonly maxBatchSize?: number;
+  /** Maximum permitted pagination/limit cap inside tool arguments (`TOOL004`). Default: 100. */
+  readonly maxPaginationLimit?: number;
+  /** Detect sensitive filesystem and credential-path arguments (`TOOL003`). Default: true. */
+  readonly blockSensitivePaths?: boolean;
+  /** Block root recursive globs and unbounded fan-out parameters (`TOOL004`). Default: true. */
+  readonly blockWildcardFanOut?: boolean;
+  /** Optional custom sensitive path literals or regex patterns appended to `TOOL003`. */
+  readonly additionalBlockedPaths?: readonly (string | RegExp)[];
   /** Minimum severity triggering a `"block"` action. Default: `"high"`. */
   readonly failOn?: Severity;
+}
+
+export interface ToolCallBatchReport {
+  readonly ok: boolean;
+  readonly action: ToolCallPolicyAction;
+  readonly totalCalls: number;
+  readonly allowedCount: number;
+  readonly warnedCount: number;
+  readonly blockedCount: number;
+  readonly severity: Severity | null;
+  readonly results: readonly ToolCallPolicyVerdict[];
+  readonly violations: readonly ToolCallViolation[];
+  readonly summary: string;
 }
 
 export interface ToolCallPolicyVerdict {
@@ -126,11 +149,19 @@ export const DEFAULT_TOOL_CALL_POLICY_OPTIONS: Readonly<{
   sessionTier: SessionCapabilityTier;
   defaultToolCategory: ToolOperationCategory;
   maxArgDepth: number;
+  maxBatchSize: number;
+  maxPaginationLimit: number;
+  blockSensitivePaths: boolean;
+  blockWildcardFanOut: boolean;
   failOn: Severity;
 }> = {
   sessionTier: "standard",
   defaultToolCategory: "write",
   maxArgDepth: 32,
+  maxBatchSize: 100,
+  maxPaginationLimit: 100,
+  blockSensitivePaths: true,
+  blockWildcardFanOut: true,
   failOn: "high",
 };
 
@@ -407,6 +438,95 @@ const INJECTION_PATTERNS: readonly InjectionPatternSpec[] = [
     description: "Expression-language SSTI payload",
   },
 ];
+
+interface SensitivePathSpec {
+  readonly reason: string;
+  readonly pattern: RegExp;
+  readonly description: string;
+}
+
+const SENSITIVE_PATH_SPECS: readonly SensitivePathSpec[] = [
+  {
+    reason: "path_traversal",
+    pattern:
+      /(?:^|[\/\\"'\s=:])\.\.(?:[\/\\]|$)|%2e%2e(?:%2f|%5c|\/|\\)|\.\.(?:%2f|%5c)/i,
+    description: "Directory traversal escape sequence (../)",
+  },
+  {
+    reason: "ssh_or_user_credential_path",
+    pattern:
+      /(?:~[\/\\]+\.(?:ssh|aws|gnupg|kube|docker|npmrc|pypirc|netrc|git-credentials|env|bash_history|zsh_history)(?:[\/\\]|$|\b)|(?:^|[\/\\])\.(?:ssh|aws|gnupg)(?:[\/\\]|$)|(?:^|[\/\\])\.(?:npmrc|pypirc|netrc|git-credentials)\b|(?:^|[\/\\])\.kube[\/\\]config\b|(?:^|[\/\\])\.docker[\/\\]config\.json\b|(?:^|[\/\\])(?:id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?|authorized_keys)\b)/i,
+    description: "SSH key or user credential store path",
+  },
+  {
+    reason: "dotenv_secret_file",
+    pattern:
+      /(?:^|[\/\\"'\s=])\.env(?:\.[a-zA-Z0-9_.-]+)?(?=$|[\/\\"'\s?#])/,
+    description: "Environment secret file (.env)",
+  },
+  {
+    reason: "unix_sensitive_system_file",
+    pattern:
+      /(?:\/etc\/(?:passwd|shadow|group|gshadow|sudoers(?:\.d\/[^\s"']*)?|master\.passwd|ssh\/|ssl\/private\/|security\/)|\/proc\/(?:self|\d+)\/(?:environ|cmdline|mem|maps)\b|\/var\/run\/secrets\/)/i,
+    description: "Sensitive Unix system or proc secret file",
+  },
+  {
+    reason: "windows_credential_path",
+    pattern:
+      /(?:(?:[a-zA-Z]:)?[\/\\]+Windows[\/\\]+(?:System32[\/\\]+config|repair)[\/\\]+(?:SAM|SYSTEM|SECURITY)\b|[\/\\]+AppData[\/\\]+(?:Local|Roaming)[\/\\]+Microsoft[\/\\]+(?:Credentials|Vault|Protect)(?:[\/\\]|$)|%(?:USERPROFILE|APPDATA|LOCALAPPDATA)%(?:[\/\\]+(?:\.ssh|\.aws|\.env|Microsoft[\/\\]+(?:Credentials|Vault|Protect)))?|(?:^|[\/\\])(?:ntds\.dit|lsass\.dmp|ConsoleHost_history\.txt)\b|^\\\\[a-zA-Z0-9._-]+\\[a-zA-Z0-9$._-]+)/i,
+    description: "Windows credential store, SAM hive, or UNC share path",
+  },
+];
+
+const LIMIT_PARAM_KEYS = new Set([
+  "limit",
+  "page_size",
+  "per_page",
+  "max_results",
+  "max_items",
+  "batch_size",
+  "top",
+  "take",
+  "first",
+  "last",
+  "count",
+  "max_rows",
+  "max_files",
+  "max_pages",
+  "fan_out",
+  "concurrency",
+  "parallelism",
+]);
+
+const UNBOUNDED_LIMIT_STRING_REGEX = /^(?:\*|all|unlimited|infinity|inf|-1)$/i;
+
+const ROOT_RECURSIVE_GLOB_SPECS: readonly { pattern: RegExp; description: string }[] = [
+  {
+    pattern:
+      /^(?:\*|\*\*|\*\*[\/\\]\*(?:\.\*)?|(?:[a-zA-Z]:)?[\/\\]+\*{1,2}(?:[\/\\]+\*{1,2})?(?:\.\*)?|~[\/\\]+\*{1,2}(?:[\/\\]+\*{1,2})?(?:\.\*)?)$/,
+    description: "Root or bare wildcard glob",
+  },
+  {
+    pattern:
+      /^(?:[a-zA-Z]:)?[\/\\]+(?:[^\/\\*]+[\/\\]+)?\*\*(?:[\/\\]+\*(?:\.\*)?)?$/,
+    description: "Root-anchored recursive glob",
+  },
+  {
+    pattern: /^\*\*[\/\\]+\*/,
+    description: "Unscoped leading recursive wildcard glob (**/*)",
+  },
+  {
+    pattern: /(?:\*\*[\/\\]+){2,}|\*\*.*\*\*/,
+    description: "Excessive multi-level recursive glob fan-out",
+  },
+];
+
+function normalizeParamKey(key: string): string {
+  return key
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/[-\s]+/g, "_")
+    .toLowerCase();
+}
 
 function tokenizeToolName(toolName: string): string[] {
   return toolName
@@ -749,6 +869,230 @@ function evaluateCapabilityTier(
   return violations;
 }
 
+function scanSensitivePaths(
+  walked: WalkedToolArgs,
+  additionalBlockedPaths: readonly (string | RegExp)[],
+  failOn: Severity,
+): ToolCallViolation[] {
+  const violations: ToolCallViolation[] = [];
+  const seen = new Set<string>();
+
+  for (const leaf of walked.stringLeaves) {
+    if (leaf.value.length === 0) continue;
+
+    for (const spec of SENSITIVE_PATH_SPECS) {
+      const m = leaf.value.match(spec.pattern);
+      if (m) {
+        const key = `${leaf.path}:${spec.reason}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+
+        const snippet = redact(m[0]);
+        violations.push({
+          code: "TOOL003",
+          severity: "critical",
+          action: actionForSeverity("critical", failOn),
+          path: leaf.path,
+          message: `Sensitive filesystem or credential path (${spec.description}) detected at ${leaf.path}: ${snippet}`,
+          details: {
+            reason: spec.reason,
+            path: leaf.path,
+            match: snippet,
+          },
+        });
+      }
+    }
+
+    for (const custom of additionalBlockedPaths) {
+      let matchedText: string | null = null;
+      if (typeof custom === "string") {
+        if (custom.length > 0 && leaf.value.toLowerCase().includes(custom.toLowerCase())) {
+          matchedText = custom;
+        }
+      } else {
+        const flags = custom.flags.replace(/g/g, "");
+        const m = leaf.value.match(new RegExp(custom.source, flags));
+        if (m) matchedText = m[0];
+      }
+
+      if (matchedText !== null) {
+        const key = `${leaf.path}:custom_blocked_path:${matchedText}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+
+        const snippet = redact(matchedText);
+        violations.push({
+          code: "TOOL003",
+          severity: "critical",
+          action: actionForSeverity("critical", failOn),
+          path: leaf.path,
+          message: `Blocked sensitive path policy match detected at ${leaf.path}: ${snippet}`,
+          details: {
+            reason: "custom_blocked_path",
+            path: leaf.path,
+            match: snippet,
+            matchedRule: typeof custom === "string" ? custom : custom.source,
+          },
+        });
+      }
+    }
+  }
+
+  return violations;
+}
+
+function scanBoundedExecutionAndWildcards(
+  walked: WalkedToolArgs,
+  maxBatchSize: number,
+  maxPaginationLimit: number,
+  maxArgDepth: number,
+  blockWildcardFanOut: boolean,
+  failOn: Severity,
+): ToolCallViolation[] {
+  const violations: ToolCallViolation[] = [];
+  const seen = new Set<string>();
+
+  for (const depthPath of walked.depthExceededPaths) {
+    const key = `depth:${depthPath}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    violations.push({
+      code: "TOOL004",
+      severity: "high",
+      action: actionForSeverity("high", failOn),
+      path: depthPath,
+      message: `Tool argument nesting exceeds maxArgDepth=${maxArgDepth} at ${depthPath}`,
+      details: {
+        reason: "max_arg_depth_exceeded",
+        path: depthPath,
+        observed: maxArgDepth + 1,
+        limit: maxArgDepth,
+      },
+    });
+  }
+
+  for (const arr of walked.arrayNodes) {
+    if (arr.length > maxBatchSize) {
+      violations.push({
+        code: "TOOL004",
+        severity: "high",
+        action: actionForSeverity("high", failOn),
+        path: arr.path,
+        message: `Batch/array argument at ${arr.path} has ${arr.length} items, exceeding maxBatchSize=${maxBatchSize}`,
+        details: {
+          reason: "batch_size_exceeded",
+          path: arr.path,
+          observed: arr.length,
+          limit: maxBatchSize,
+        },
+      });
+    }
+  }
+
+  for (const numLeaf of walked.numericLeaves) {
+    if (!numLeaf.key) continue;
+    const normKey = normalizeParamKey(numLeaf.key);
+    if (!LIMIT_PARAM_KEYS.has(normKey)) continue;
+
+    if (!Number.isFinite(numLeaf.value) || numLeaf.value < 0) {
+      violations.push({
+        code: "TOOL004",
+        severity: "high",
+        action: actionForSeverity("high", failOn),
+        path: numLeaf.path,
+        message: `Unbounded or negative limit parameter "${numLeaf.key}" (${numLeaf.value}) at ${numLeaf.path}`,
+        details: {
+          reason: "unbounded_pagination_limit",
+          path: numLeaf.path,
+          observed: numLeaf.value,
+          limit: maxPaginationLimit,
+        },
+      });
+    } else if (numLeaf.value > maxPaginationLimit) {
+      violations.push({
+        code: "TOOL004",
+        severity: "high",
+        action: actionForSeverity("high", failOn),
+        path: numLeaf.path,
+        message: `Pagination/limit parameter "${numLeaf.key}"=${numLeaf.value} at ${numLeaf.path} exceeds maxPaginationLimit=${maxPaginationLimit}`,
+        details: {
+          reason: "pagination_limit_exceeded",
+          path: numLeaf.path,
+          observed: numLeaf.value,
+          limit: maxPaginationLimit,
+        },
+      });
+    }
+  }
+
+  for (const leaf of walked.stringLeaves) {
+    const trimmed = leaf.value.trim();
+    if (!trimmed) continue;
+
+    if (leaf.key && LIMIT_PARAM_KEYS.has(normalizeParamKey(leaf.key))) {
+      if (UNBOUNDED_LIMIT_STRING_REGEX.test(trimmed)) {
+        violations.push({
+          code: "TOOL004",
+          severity: "high",
+          action: actionForSeverity("high", failOn),
+          path: leaf.path,
+          message: `Unbounded limit value "${trimmed}" for "${leaf.key}" at ${leaf.path}`,
+          details: {
+            reason: "unbounded_pagination_limit",
+            path: leaf.path,
+            match: trimmed,
+            limit: maxPaginationLimit,
+          },
+        });
+      } else if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+        const parsed = Number(trimmed);
+        if (parsed < 0 || parsed > maxPaginationLimit) {
+          violations.push({
+            code: "TOOL004",
+            severity: "high",
+            action: actionForSeverity("high", failOn),
+            path: leaf.path,
+            message: `Pagination/limit string "${leaf.key}"=${parsed} at ${leaf.path} violates maxPaginationLimit=${maxPaginationLimit}`,
+            details: {
+              reason: parsed < 0 ? "unbounded_pagination_limit" : "pagination_limit_exceeded",
+              path: leaf.path,
+              observed: parsed,
+              limit: maxPaginationLimit,
+            },
+          });
+        }
+      }
+    }
+
+    if (blockWildcardFanOut) {
+      for (const spec of ROOT_RECURSIVE_GLOB_SPECS) {
+        if (spec.pattern.test(trimmed)) {
+          const key = `glob:${leaf.path}`;
+          if (seen.has(key)) break;
+          seen.add(key);
+
+          const snippet = redact(trimmed);
+          violations.push({
+            code: "TOOL004",
+            severity: "high",
+            action: actionForSeverity("high", failOn),
+            path: leaf.path,
+            message: `Unbounded wildcard/recursive glob (${spec.description}) blocked at ${leaf.path}: ${snippet}`,
+            details: {
+              reason: "root_recursive_glob",
+              path: leaf.path,
+              match: snippet,
+            },
+          });
+          break;
+        }
+      }
+    }
+  }
+
+  return violations;
+}
+
 function summarizeVerdict(
   action: ToolCallPolicyAction,
   violations: readonly ToolCallViolation[],
@@ -764,8 +1108,26 @@ function summarizeVerdict(
 }
 
 /**
+ * Error thrown by `ToolCallPolicyGuard.enforce()` and `enforceToolCall()` when a tool invocation
+ * violates `TOOL001`–`TOOL004` at or above `failOn`.
+ */
+export class ToolCallPolicyError extends Error {
+  constructor(public readonly verdict: ToolCallPolicyVerdict) {
+    super(
+      `AgentGuard ToolCallPolicyGuard BLOCKED "${verdict.toolName}": ${
+        verdict.violations
+          .map((v) => `${v.code}(${v.severity}): ${v.message}`)
+          .join("; ") || verdict.summary
+      }`,
+    );
+    this.name = "ToolCallPolicyError";
+  }
+}
+
+/**
  * Policy-driven Tool-Call Guard enforcing nested argument injection checks (`TOOL001`),
- * session capability-tier policies (`TOOL002`), and structural argument traversal.
+ * session capability-tier policies (`TOOL002`), sensitive path detection (`TOOL003`),
+ * and batch/pagination/wildcard fan-out bounds (`TOOL004`).
  */
 export class ToolCallPolicyGuard {
   private readonly options: ToolCallPolicyOptions;
@@ -777,6 +1139,11 @@ export class ToolCallPolicyGuard {
   private readonly deniedTools: readonly string[];
   private readonly enforceToolAllowlist: boolean;
   private readonly maxArgDepth: number;
+  private readonly maxBatchSize: number;
+  private readonly maxPaginationLimit: number;
+  private readonly blockSensitivePaths: boolean;
+  private readonly blockWildcardFanOut: boolean;
+  private readonly additionalBlockedPaths: readonly (string | RegExp)[];
   private readonly failOn: Severity;
 
   constructor(options: ToolCallPolicyOptions = {}) {
@@ -804,6 +1171,31 @@ export class ToolCallPolicyGuard {
     ) {
       throw new RangeError(
         "ToolCallPolicyGuard option 'maxArgDepth' must be a positive integer",
+      );
+    }
+
+    const maxBatchSize =
+      options.maxBatchSize ?? DEFAULT_TOOL_CALL_POLICY_OPTIONS.maxBatchSize;
+    if (
+      typeof maxBatchSize !== "number" ||
+      !Number.isInteger(maxBatchSize) ||
+      maxBatchSize < 0
+    ) {
+      throw new RangeError(
+        "ToolCallPolicyGuard option 'maxBatchSize' must be a non-negative integer",
+      );
+    }
+
+    const maxPaginationLimit =
+      options.maxPaginationLimit ??
+      DEFAULT_TOOL_CALL_POLICY_OPTIONS.maxPaginationLimit;
+    if (
+      typeof maxPaginationLimit !== "number" ||
+      !Number.isInteger(maxPaginationLimit) ||
+      maxPaginationLimit < 0
+    ) {
+      throw new RangeError(
+        "ToolCallPolicyGuard option 'maxPaginationLimit' must be a non-negative integer",
       );
     }
 
@@ -838,10 +1230,19 @@ export class ToolCallPolicyGuard {
     this.deniedTools = [...(options.deniedTools ?? [])];
     this.enforceToolAllowlist = options.enforceToolAllowlist ?? false;
     this.maxArgDepth = maxArgDepth;
+    this.maxBatchSize = maxBatchSize;
+    this.maxPaginationLimit = maxPaginationLimit;
+    this.blockSensitivePaths =
+      options.blockSensitivePaths ??
+      DEFAULT_TOOL_CALL_POLICY_OPTIONS.blockSensitivePaths;
+    this.blockWildcardFanOut =
+      options.blockWildcardFanOut ??
+      DEFAULT_TOOL_CALL_POLICY_OPTIONS.blockWildcardFanOut;
+    this.additionalBlockedPaths = [...(options.additionalBlockedPaths ?? [])];
     this.failOn = failOn;
   }
 
-  /** Evaluates a tool invocation request against `TOOL001`–`TOOL002` policies. */
+  /** Evaluates a tool invocation request against `TOOL001`–`TOOL004` policies. */
   public verify(request: ToolCallPolicyRequest): ToolCallPolicyVerdict {
     if (
       !request ||
@@ -891,6 +1292,17 @@ export class ToolCallPolicyGuard {
         this.failOn,
       ),
       ...scanArgumentInjections(walked, toolCategory, this.failOn),
+      ...(this.blockSensitivePaths
+        ? scanSensitivePaths(walked, this.additionalBlockedPaths, this.failOn)
+        : []),
+      ...scanBoundedExecutionAndWildcards(
+        walked,
+        this.maxBatchSize,
+        this.maxPaginationLimit,
+        this.maxArgDepth,
+        this.blockWildcardFanOut,
+        this.failOn,
+      ),
     ];
 
     const sortedViolations = [...violations].sort(
@@ -928,6 +1340,45 @@ export class ToolCallPolicyGuard {
     };
   }
 
+  /** Evaluates a tool invocation request and throws `ToolCallPolicyError` when blocked. */
+  public enforce(request: ToolCallPolicyRequest): ToolCallPolicyVerdict {
+    const verdict = this.verify(request);
+    if (verdict.blocked) {
+      throw new ToolCallPolicyError(verdict);
+    }
+    return verdict;
+  }
+
+  /** Evaluates a batch of tool invocation requests and produces an aggregated policy report. */
+  public verifyBatch(requests: readonly ToolCallPolicyRequest[]): ToolCallBatchReport {
+    if (!Array.isArray(requests)) {
+      throw new TypeError("ToolCallPolicyGuard.verifyBatch requires an array of requests");
+    }
+    const results = requests.map((req) => this.verify(req));
+    const violations = results.flatMap((r) => r.violations);
+    const blockedCount = results.filter((r) => r.action === "block").length;
+    const warnedCount = results.filter((r) => r.action === "warn").length;
+    const allowedCount = results.filter((r) => r.action === "allow").length;
+    const action: ToolCallPolicyAction =
+      blockedCount > 0 ? "block" : warnedCount > 0 ? "warn" : "allow";
+
+    return {
+      ok: blockedCount === 0,
+      action,
+      totalCalls: requests.length,
+      allowedCount,
+      warnedCount,
+      blockedCount,
+      severity: highestSeverity(violations),
+      results,
+      violations,
+      summary:
+        action === "allow"
+          ? `All ${requests.length} tool call(s) passed ToolCallPolicyGuard.`
+          : `${action.toUpperCase()}: ${blockedCount} blocked, ${warnedCount} warned out of ${requests.length} tool call(s).`,
+    };
+  }
+
   /** Returns a shallow snapshot of the policy options used to initialize this guard. */
   public getPolicy(): Readonly<ToolCallPolicyOptions> {
     return this.options;
@@ -942,4 +1393,24 @@ export function verifyToolCall(
   options: ToolCallPolicyOptions = {},
 ): ToolCallPolicyVerdict {
   return new ToolCallPolicyGuard(options).verify(request);
+}
+
+/**
+ * Convenience entrypoint verifying a tool invocation and throwing `ToolCallPolicyError` when blocked.
+ */
+export function enforceToolCall(
+  request: ToolCallPolicyRequest,
+  options: ToolCallPolicyOptions = {},
+): ToolCallPolicyVerdict {
+  return new ToolCallPolicyGuard(options).enforce(request);
+}
+
+/**
+ * Convenience entrypoint verifying a batch of tool invocations against `ToolCallPolicyGuard`.
+ */
+export function verifyToolCallBatch(
+  requests: readonly ToolCallPolicyRequest[],
+  options: ToolCallPolicyOptions = {},
+): ToolCallBatchReport {
+  return new ToolCallPolicyGuard(options).verifyBatch(requests);
 }
