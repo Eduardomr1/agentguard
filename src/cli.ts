@@ -22,10 +22,17 @@ import { auditRagBatch } from "./ragGuard.js";
 import { ALL_TOOL_CAPABILITIES, auditSupplyChain } from "./supplyChainGuard.js";
 import type { ToolManifestLockfile } from "./manifestPinning.js";
 import type { SupplyChainAuditInput, ToolCapability } from "./supplyChainGuard.js";
+import { verifyToolCall } from "./toolCallPolicyGuard.js";
+import type {
+  CapabilityMatrix,
+  SessionCapabilityTier,
+  ToolCallPolicyRequest,
+  ToolOperationCategory,
+} from "./toolCallPolicyGuard.js";
 import type { Category, PolicyConfig, Severity, Target } from "./types.js";
 import { AgentGuardWatcher } from "./watch.js";
 
-const USAGE = `agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation] [options]
+const USAGE = `agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation|inspect-tool] [options]
 
 Commands:
   agentguard [file|-]            audit a single file or stdin
@@ -36,12 +43,13 @@ Commands:
   agentguard rag [file]          audit retrieved RAG chunks (JSON) for indirect injection & leaks
   agentguard supply-chain [file] audit MCP servers & tool manifests (JSON) for poisoning & rug-pull
   agentguard delegation [file]   verify multi-agent delegation scopes, hops, handoff & token (JSON)
+  agentguard inspect-tool [file] inspect a tool call JSON payload for injection, tier, path & fan-out policy
 
 Options:
   --target prompt|output         what is being audited (default: prompt)
   --schema <file.json>           validate text as JSON against this schema
   --config <file.json>           config with disable/failOn/policy/custom rules
-  --fail-on <severity>           low|medium|high|critical (default: low; high for supply-chain/delegation)
+  --fail-on <severity>           low|medium|high|critical (default: low; high for supply-chain/delegation/inspect-tool)
   --min-severity <severity>      retain only findings at or above severity
   --category <cat,...>           restrict audit to categories (injection,secret,pii,schema,supply-chain)
   --allow-pattern <regex>        allowlist regex pattern (repeatable)
@@ -66,6 +74,11 @@ Options:
   --secret-key <key>             HMAC-SHA256 key for capability token verification (delegation)
   --require-token                require a signed capability token (delegation)
   --now-ms <epochMs>             timestamp override for token expiration check (delegation)
+  --tier <tier>                  session capability tier (untrusted|read_only|standard|privileged|admin)
+  --allow-tool <name,...>        explicitly allowlisted tool names/patterns (inspect-tool, repeatable)
+  --deny-tool <name,...>         explicitly denied tool names/patterns (inspect-tool, repeatable)
+  --max-batch <n>                maximum batch/array size cap (inspect-tool, default: 100)
+  --max-limit <n>                maximum pagination limit cap (inspect-tool, default: 100)
   --mcp                          launch Model Context Protocol (MCP) server over stdio
 
 Exit codes: 0 clean, 1 findings/gate failure, 2 usage error`;
@@ -129,6 +142,11 @@ export async function runCli(
         "secret-key": { type: "string" },
         "require-token": { type: "boolean", default: false },
         "now-ms": { type: "string" },
+        tier: { type: "string" },
+        "allow-tool": { type: "string", multiple: true },
+        "deny-tool": { type: "string", multiple: true },
+        "max-batch": { type: "string" },
+        "max-limit": { type: "string" },
         mcp: { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
@@ -663,6 +681,161 @@ export async function runCli(
       logOut(`Summary: ${verdict.summary}`);
       for (const v of verdict.violations) {
         logOut(`- [${v.severity.toUpperCase()}] ${v.code} ${v.message}`);
+      }
+    }
+
+    return verdict.ok ? 0 : 1;
+  }
+
+  // Policy-driven tool-call inspection command
+  if (positionals[0] === "inspect-tool") {
+    const src = positionals[1] ?? "-";
+    let content = "";
+    try {
+      content = readSrc(src);
+    } catch (e) {
+      logErr(`Error reading tool-call input: ${(e as Error).message}`);
+      return 2;
+    }
+
+    let rawParsed: unknown;
+    try {
+      rawParsed = JSON.parse(content);
+    } catch (e) {
+      logErr(`Invalid tool-call JSON: ${(e as Error).message}`);
+      return 2;
+    }
+
+    if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
+      logErr("Tool-call input must be a JSON object with 'toolName' and optional 'arguments'");
+      return 2;
+    }
+
+    const obj = rawParsed as Record<string, unknown>;
+    const rawToolName =
+      typeof obj.toolName === "string"
+        ? obj.toolName
+        : typeof obj.name === "string"
+          ? obj.name
+          : "";
+    if (rawToolName.trim().length === 0) {
+      logErr("Tool-call JSON must include a non-empty 'toolName' string");
+      return 2;
+    }
+
+    let maxBatchSize: number | undefined;
+    if (values["max-batch"] !== undefined) {
+      const parsedBatch = Number(values["max-batch"]);
+      if (!Number.isInteger(parsedBatch) || parsedBatch < 0) {
+        logErr("Invalid --max-batch: expected a non-negative integer.");
+        return 2;
+      }
+      maxBatchSize = parsedBatch;
+    } else if (typeof obj.maxBatchSize === "number") {
+      maxBatchSize = obj.maxBatchSize;
+    }
+
+    let maxPaginationLimit: number | undefined;
+    if (values["max-limit"] !== undefined) {
+      const parsedLimit = Number(values["max-limit"]);
+      if (!Number.isInteger(parsedLimit) || parsedLimit < 0) {
+        logErr("Invalid --max-limit: expected a non-negative integer.");
+        return 2;
+      }
+      maxPaginationLimit = parsedLimit;
+    } else if (typeof obj.maxPaginationLimit === "number") {
+      maxPaginationLimit = obj.maxPaginationLimit;
+    }
+
+    const splitToolFlags = (entries: readonly string[] | undefined): string[] | undefined => {
+      if (!entries || entries.length === 0) return undefined;
+      return entries
+        .flatMap((entry) => entry.split(","))
+        .map((s) => s.trim())
+        .filter(Boolean);
+    };
+
+    const allowedTools =
+      splitToolFlags(values["allow-tool"]) ??
+      (Array.isArray(obj.allowedTools)
+        ? obj.allowedTools.filter((s): s is string => typeof s === "string")
+        : undefined);
+
+    const deniedTools =
+      splitToolFlags(values["deny-tool"]) ??
+      (Array.isArray(obj.deniedTools)
+        ? obj.deniedTools.filter((s): s is string => typeof s === "string")
+        : undefined);
+
+    const sessionTier =
+      values.tier ?? (typeof obj.sessionTier === "string" ? obj.sessionTier : undefined);
+    const toolFailOn = (values["fail-on"] ?? cfg.failOn ?? "high") as Severity;
+
+    const request: ToolCallPolicyRequest = {
+      toolName: rawToolName,
+      arguments: obj.arguments !== undefined ? obj.arguments : {},
+      ...(sessionTier !== undefined
+        ? { sessionTier: sessionTier as SessionCapabilityTier }
+        : {}),
+      ...(typeof obj.toolCategory === "string"
+        ? { toolCategory: obj.toolCategory as ToolOperationCategory }
+        : {}),
+    };
+
+    let verdict;
+    try {
+      verdict = verifyToolCall(request, {
+        ...(sessionTier !== undefined
+          ? { sessionTier: sessionTier as SessionCapabilityTier }
+          : {}),
+        ...(allowedTools !== undefined ? { allowedTools } : {}),
+        ...(deniedTools !== undefined ? { deniedTools } : {}),
+        ...(typeof obj.enforceToolAllowlist === "boolean"
+          ? { enforceToolAllowlist: obj.enforceToolAllowlist }
+          : {}),
+        ...(obj.capabilityMatrix &&
+        typeof obj.capabilityMatrix === "object" &&
+        !Array.isArray(obj.capabilityMatrix)
+          ? { capabilityMatrix: obj.capabilityMatrix as CapabilityMatrix }
+          : {}),
+        ...(obj.toolCategories &&
+        typeof obj.toolCategories === "object" &&
+        !Array.isArray(obj.toolCategories)
+          ? { toolCategories: obj.toolCategories as Record<string, ToolOperationCategory> }
+          : {}),
+        ...(typeof obj.defaultToolCategory === "string"
+          ? { defaultToolCategory: obj.defaultToolCategory as ToolOperationCategory }
+          : {}),
+        ...(maxBatchSize !== undefined ? { maxBatchSize } : {}),
+        ...(maxPaginationLimit !== undefined ? { maxPaginationLimit } : {}),
+        ...(typeof obj.maxArgDepth === "number" ? { maxArgDepth: obj.maxArgDepth } : {}),
+        ...(typeof obj.blockSensitivePaths === "boolean"
+          ? { blockSensitivePaths: obj.blockSensitivePaths }
+          : {}),
+        ...(typeof obj.blockWildcardFanOut === "boolean"
+          ? { blockWildcardFanOut: obj.blockWildcardFanOut }
+          : {}),
+        failOn: toolFailOn,
+      });
+    } catch (e) {
+      logErr(`Invalid tool-call policy parameters: ${(e as Error).message}`);
+      return 2;
+    }
+
+    if (values.json) {
+      logOut(JSON.stringify(verdict, null, 2));
+    } else {
+      logOut("=== AgentGuard Tool Call Policy Inspection ===");
+      logOut(
+        `Action: ${verdict.action.toUpperCase()} | Tool: ${verdict.toolName} (${verdict.toolCategory}) | Tier: ${verdict.sessionTier}`,
+      );
+      logOut(
+        `Inspected Args: ${verdict.inspectedArgsCount} | Max Depth: ${verdict.maxArgDepthReached}`,
+      );
+      logOut(`Summary: ${verdict.summary}`);
+      for (const v of verdict.violations) {
+        const loc = v.path ? ` [${v.path}]` : "";
+        logOut(`- [${v.severity.toUpperCase()}] ${v.code}${loc} ${v.message}`);
       }
     }
 
