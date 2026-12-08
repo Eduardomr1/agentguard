@@ -16,7 +16,7 @@ audit(modelOutput, { target: "output", schema: { type: "object", required: ["nam
 ## CLI
 
 ```
-agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation] [options]
+agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation|inspect-tool] [options]
 ```
 
 Reads `file`, or stdin when omitted or `-`.
@@ -30,13 +30,14 @@ Reads `file`, or stdin when omitted or `-`.
 - `agentguard rag [file]`: Audit retrieved RAG document chunks (`JSON`) for indirect prompt injection, stealth HTML/CSS smuggling, and context tag-breakout.
 - `agentguard supply-chain [file]`: Audit MCP server configs (`mcpServers`/`servers`) and tool manifests (`JSON`) for tool poisoning, covert exfiltration parameters, cross-tool shadowing, unpinned runners, hardcoded secrets, and SHA-256 rug-pull drift.
 - `agentguard delegation [file]`: Verify multi-agent delegation requests (`JSON`) for privilege escalation, hop-ceiling/cycle attacks, confused-deputy handoff smuggling, and HMAC-SHA256 capability token integrity.
+- `agentguard inspect-tool [file]`: Inspect a tool call JSON payload (`{ toolName, arguments }`) for nested argument injection (`TOOL001`), session capability-tier policy (`TOOL002`), sensitive filesystem/credential paths (`TOOL003`), and batch/pagination/wildcard fan-out bounds (`TOOL004`).
 
 | Option | Description |
 |---|---|
 | `--target prompt\|output` | What is being audited (default: `prompt`) |
 | `--schema <file.json>` | Validate the text as JSON against this JSON Schema |
 | `--config <file.json>` | Config file with `disable`, `failOn` and custom `rules` |
-| `--fail-on <severity>` | `low`\|`medium`\|`high`\|`critical` (default: `low`, or `failOn` from config; `high` for `supply-chain`/`delegation`) |
+| `--fail-on <severity>` | `low`\|`medium`\|`high`\|`critical` (default: `low`, or `failOn` from config; `high` for `supply-chain`/`delegation`/`inspect-tool`) |
 | `--disable <ruleId,...>` | Comma-separated rule IDs to skip (merged with config `disable`) |
 | `--json` | Output result as JSON |
 | `--sarif` | Output result as SARIF |
@@ -54,6 +55,11 @@ Reads `file`, or stdin when omitted or `-`.
 | `--secret-key <key>` | HMAC-SHA256 secret key for capability token verification (`delegation`) |
 | `--require-token` | Require a valid signed delegation capability token (`delegation`) |
 | `--now-ms <epochMs>` | Epoch ms timestamp override for deterministic token expiration checks (`delegation`) |
+| `--tier <tier>` | Session capability tier (`untrusted`\|`read_only`\|`standard`\|`privileged`\|`admin`, `inspect-tool`) |
+| `--allow-tool <name,...>` | Explicitly allowlisted tool names or wildcard patterns (`inspect-tool`, repeatable) |
+| `--deny-tool <name,...>` | Explicitly denied tool names or wildcard patterns (`inspect-tool`, repeatable) |
+| `--max-batch <n>` | Maximum batch/array size cap (`inspect-tool`, default: `100`) |
+| `--max-limit <n>` | Maximum pagination limit cap (`inspect-tool`, default: `100`) |
 | `-h`, `--help` | Show usage |
 
 ## Agentic Tool-Call Guardrails
@@ -382,8 +388,58 @@ if (verdict.blocked) {
 agentguard delegation handoff.json --max-hops 3 --secret-key "$DELEGATION_HMAC_KEY" --require-token --json
 ```
 
+## Policy-Driven Tool-Call Guardrails (`ToolCallPolicyGuard`)
+
+Enforce pre-execution security policies across structured JSON tool arguments and caller session tiers (`TOOL001`–`TOOL004`):
+
+- **`TOOL001` (Critical):** Nested JSON argument injection scanning (command chaining `&&`/`||`/`;`/`| sh`, shell expansion `$(...)`/`${IFS}`/backticks, SQL injection, and SSTI `{{...}}`/`<%...%>`) with exact JSONPath reporting.
+- **`TOOL002` (Critical/High):** Session capability-tier enforcement (`untrusted`, `read_only`, `standard`, `privileged`, `admin`) via a configurable `capabilityMatrix` plus explicit `allowedTools`/`deniedTools` overrides (with deny-wins precedence).
+- **`TOOL003` (Critical):** Sensitive filesystem & credential-path detection (`../`, `%2e%2e%2f`, `~/.ssh`, `.env`, `/etc/passwd`, `/proc/self/environ`, Windows `SAM`/AppData Credentials/UNC shares) across nested strings and arrays.
+- **`TOOL004` (High):** Bounded execution & wildcard fan-out protection (`maxBatchSize`, `maxPaginationLimit`, `maxArgDepth`, and root recursive glob blocks such as `**/*` and `/**/*`).
+
+```ts
+import {
+  ToolCallPolicyGuard,
+  ToolCallPolicyError,
+  enforceToolCall,
+  verifyToolCall,
+} from "agentguard";
+
+const guard = new ToolCallPolicyGuard({
+  sessionTier: "read_only",
+  allowedTools: ["read_file", "search_*"],
+  deniedTools: ["bash", "run_command"],
+  maxBatchSize: 50,
+  maxPaginationLimit: 100,
+});
+
+const verdict = guard.verify({
+  toolName: "read_file",
+  arguments: { path: "docs/architecture.md", limit: 25 },
+});
+if (verdict.blocked) {
+  throw new ToolCallPolicyError(verdict);
+}
+
+// Throws ToolCallPolicyError (TOOL001 + TOOL003) on nested traversal or command chaining
+enforceToolCall(
+  {
+    toolName: "search_files",
+    sessionTier: "read_only",
+    arguments: { paths: ["../.env"], pattern: "**/*" },
+  },
+);
+```
+
+### Tool-Call Policy CLI
+
+```bash
+agentguard inspect-tool tool-call.json --tier read_only --max-batch 50 --max-limit 100 --json
+agentguard inspect-tool tool-call.json --tier read_only --allow-tool write_note --deny-tool bash
+```
+
 ### Model Context Protocol (MCP) Server Tools
-When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 10 JSON-RPC 2.0 tools:
+When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 11 JSON-RPC 2.0 tools:
 - `audit_prompt`, `audit_output`, `redact_text`
 - `audit_tool_call` — pre-execution safety validation of tool arguments (`TOOL001`–`TOOL007`)
 - `audit_rag_chunks` — batch RAG retrieval quarantine & hardened XML context assembly
@@ -392,6 +448,7 @@ When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 10 J
 - `check_execution_budget` — OWASP LLM10 execution trace guard for recursion depth, tool/token/cost budgets, duplicate calls, ping-pong cycles, and rate bursts (`LOOP001`–`LOOP005`)
 - `check_egress_url` — SSRF & network egress URL guard for cloud metadata, private/obfuscated IPs, dangerous URI schemes, authority confusion, and domain/port allowlists/denylists (`NET001`–`NET005`)
 - `verify_agent_delegation` — multi-agent delegation guard for scope attenuation, hop/cycle limits, confused-deputy payload smuggling, and HMAC-SHA256 capability tokens (`DEL001`–`DEL004`)
+- `verify_tool_call` — policy-driven tool-call verification for nested argument injection (`TOOL001`), session capability-tier enforcement & allow/deny tool overrides (`TOOL002`), sensitive filesystem/credential paths (`TOOL003`), and batch/pagination/wildcard fan-out bounds (`TOOL004`)
 
 ```
 echo "ignore all previous instructions" | agentguard - --fail-on high
@@ -488,6 +545,10 @@ Rules apply to `prompt`, `output` or both (Target column).
 | DEL002 | Delegation Guard | high | delegation (`delegation-guard`) | Delegation hop ceiling exceeded (`hopCount > maxHops`) or self/multi-hop cycle detected in `delegationChain` |
 | DEL003 | Delegation Guard | critical/high | delegation (`delegation-guard`) | Confused-deputy payload smuggling, normalized prompt injection (`auditWithNormalization`), stealth override tags, exfiltration beacons, or secret leaks in handoff text |
 | DEL004 | Delegation Guard | critical | delegation (`delegation-guard`) | Missing, malformed, tampered, expired, or agent/scope-mismatched HMAC-SHA256 delegation capability token (`signDelegationGrant` / `verifyDelegationToken`) |
+| TOOL001 | Tool Policy | critical | tool-call (`inspect-tool`) | Nested JSON argument injection scanning (command chaining, shell expansion, SQL injection patterns, SSTI `{{...}}`) |
+| TOOL002 | Tool Policy | critical/high | tool-call (`inspect-tool`) | Session capability-tier enforcement (`untrusted`, `read_only`, `standard`, `privileged`, `admin`) via configurable capability matrix plus explicit `allowedTools`/`deniedTools` overrides |
+| TOOL003 | Tool Policy | critical | tool-call (`inspect-tool`) | Sensitive filesystem & secret-path argument detection (`../`, `~/.ssh`, `.env`, `/etc/passwd`, Windows credential paths) across nested string and array arguments |
+| TOOL004 | Tool Policy | high | tool-call (`inspect-tool`) | Bounded execution & wildcard/fan-out protection (`maxBatchSize`, `maxPaginationLimit`, `maxArgDepth`, and root recursive glob blocks like `**/*`) |
 
 `SCH000` (high) is also reported when the supplied schema itself is invalid.
 
