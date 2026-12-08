@@ -74,7 +74,7 @@ describe("AgentGuardMcpServer", () => {
       const res = JSON.parse(resStr!);
 
       expect(res.id).toBe(2);
-      expect(res.result.tools).toHaveLength(10);
+      expect(res.result.tools).toHaveLength(11);
 
       const toolNames = res.result.tools.map((t: any) => t.name);
       expect(toolNames).toContain("audit_prompt");
@@ -87,6 +87,7 @@ describe("AgentGuardMcpServer", () => {
       expect(toolNames).toContain("check_execution_budget");
       expect(toolNames).toContain("check_egress_url");
       expect(toolNames).toContain("verify_agent_delegation");
+      expect(toolNames).toContain("verify_tool_call");
 
       const auditPrompt = res.result.tools.find(
         (t: any) => t.name === "audit_prompt",
@@ -466,7 +467,7 @@ describe("AgentGuardMcpServer", () => {
 
       const parsed = JSON.parse(outputText.trim());
       expect(parsed.id).toBe(500);
-      expect(parsed.result.tools).toHaveLength(10);
+      expect(parsed.result.tools).toHaveLength(11);
     });
   });
 
@@ -1155,6 +1156,166 @@ describe("AgentGuardMcpServer", () => {
         ))!,
       );
       expect(badHop.error.code).toBe(JSON_RPC_ERRORS.INVALID_PARAMS);
+    });
+  });
+
+  describe("tools/call - verify_tool_call", () => {
+    it("exposes schema for verify_tool_call", () => {
+      const tool = MCP_TOOLS.find((t) => t.name === "verify_tool_call");
+      expect(tool).toBeDefined();
+      expect(tool?.inputSchema.required).toEqual(["toolName"]);
+      expect(tool?.inputSchema.properties).toHaveProperty("toolName");
+      expect(tool?.inputSchema.properties).toHaveProperty("arguments");
+      expect(tool?.inputSchema.properties).toHaveProperty("sessionTier");
+      expect(tool?.inputSchema.properties).toHaveProperty("toolCategory");
+      expect(tool?.inputSchema.properties).toHaveProperty("allowedTools");
+      expect(tool?.inputSchema.properties).toHaveProperty("deniedTools");
+      expect(tool?.inputSchema.properties).toHaveProperty("capabilityMatrix");
+      expect(tool?.inputSchema.properties).toHaveProperty("maxBatchSize");
+      expect(tool?.inputSchema.properties).toHaveProperty("maxPaginationLimit");
+      expect(tool?.inputSchema.properties).toHaveProperty("blockSensitivePaths");
+      expect(tool?.inputSchema.properties).toHaveProperty("blockWildcardFanOut");
+    });
+
+    it("allows compliant read_only calls and blocks TOOL001-TOOL004 violations and overrides", async () => {
+      const server = new AgentGuardMcpServer();
+
+      const okRes = JSON.parse(
+        (await server.processLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1201,
+            method: "tools/call",
+            params: {
+              name: "verify_tool_call",
+              arguments: {
+                toolName: "read_file",
+                sessionTier: "read_only",
+                arguments: { path: "docs/api.md", limit: 25 },
+              },
+            },
+          }),
+        ))!,
+      );
+      const okData = JSON.parse(okRes.result.content[0].text);
+      expect(okData.ok).toBe(true);
+      expect(okData.action).toBe("allow");
+      expect(okData.violations).toEqual([]);
+
+      const attackRes = JSON.parse(
+        (await server.processLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1202,
+            method: "tools/call",
+            params: {
+              name: "verify_tool_call",
+              arguments: {
+                toolName: "write_file",
+                sessionTier: "read_only",
+                arguments: {
+                  paths: ["../.env", "**/*"],
+                  payload: { cmd: "ok && whoami", tmpl: "{{7*7}}" },
+                  limit: 2500,
+                },
+              },
+            },
+          }),
+        ))!,
+      );
+      const attackData = JSON.parse(attackRes.result.content[0].text);
+      expect(attackData.ok).toBe(false);
+      expect(attackData.blocked).toBe(true);
+      const codes = attackData.violations.map((v: any) => v.code);
+      expect(codes).toContain("TOOL001");
+      expect(codes).toContain("TOOL002");
+      expect(codes).toContain("TOOL003");
+      expect(codes).toContain("TOOL004");
+
+      const overrideRes = JSON.parse(
+        (await server.processLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1203,
+            method: "tools/call",
+            params: {
+              name: "verify_tool_call",
+              arguments: {
+                toolName: "write_file",
+                sessionTier: "read_only",
+                allowedTools: ["write_file"],
+                deniedTools: ["write_file"],
+                arguments: { path: "notes.txt", content: "safe" },
+              },
+            },
+          }),
+        ))!,
+      );
+      const overrideData = JSON.parse(overrideRes.result.content[0].text);
+      expect(overrideData.blocked).toBe(true);
+      expect(overrideData.violations[0]?.code).toBe("TOOL002");
+      expect(overrideData.violations[0]?.details?.reason).toBe("tool_explicitly_denied");
+    });
+
+    it("returns INVALID_PARAMS on missing or invalid verify_tool_call arguments", async () => {
+      const server = new AgentGuardMcpServer();
+
+      const missingName = JSON.parse(
+        (await server.processLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1210,
+            method: "tools/call",
+            params: { name: "verify_tool_call", arguments: { arguments: {} } },
+          }),
+        ))!,
+      );
+      expect(missingName.error.code).toBe(JSON_RPC_ERRORS.INVALID_PARAMS);
+
+      const badTier = JSON.parse(
+        (await server.processLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1211,
+            method: "tools/call",
+            params: {
+              name: "verify_tool_call",
+              arguments: { toolName: "read_file", sessionTier: "unknown_tier" },
+            },
+          }),
+        ))!,
+      );
+      expect(badTier.error.code).toBe(JSON_RPC_ERRORS.INVALID_PARAMS);
+
+      const badBatch = JSON.parse(
+        (await server.processLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1212,
+            method: "tools/call",
+            params: {
+              name: "verify_tool_call",
+              arguments: { toolName: "read_file", maxBatchSize: -1 },
+            },
+          }),
+        ))!,
+      );
+      expect(badBatch.error.code).toBe(JSON_RPC_ERRORS.INVALID_PARAMS);
+
+      const badCat = JSON.parse(
+        (await server.processLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1213,
+            method: "tools/call",
+            params: {
+              name: "verify_tool_call",
+              arguments: { toolName: "read_file", toolCategory: "bogus" },
+            },
+          }),
+        ))!,
+      );
+      expect(badCat.error.code).toBe(JSON_RPC_ERRORS.INVALID_PARAMS);
     });
   });
 });
