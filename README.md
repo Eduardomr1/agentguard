@@ -127,6 +127,7 @@ import { SessionGuard, SessionManager } from "agentguard";
 const session = new SessionGuard("tenant-user-42", {
   baseFailOn: "high",
   decayFactor: 0.85,
+  normalize: true, // deobfuscates homoglyph/zero-width/leetspeak attacks per turn
 });
 
 // Audit turn in conversational flow
@@ -141,6 +142,10 @@ if (status.lastVerdict === "block") {
 
 // Or use enforceTurn directly (throws SessionSecurityError on block)
 session.enforceTurn({ role: "user", content: userMessage });
+
+// Persist and rehydrate across stateless requests or Redis/DB storage
+const snapshot = session.exportState();
+const restored = SessionGuard.fromState(snapshot, { baseFailOn: "high", normalize: true });
 ```
 
 ### Multi-Turn Session CLI
