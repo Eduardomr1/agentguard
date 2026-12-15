@@ -29,10 +29,12 @@ import type {
   ToolCallPolicyRequest,
   ToolOperationCategory,
 } from "./toolCallPolicyGuard.js";
+import { auditMemoryBatch, auditMemoryEntry } from "./memoryGuard.js";
+import type { MemoryEntryInput, MemoryGuardOptions } from "./memoryGuard.js";
 import type { Category, PolicyConfig, Severity, Target } from "./types.js";
 import { AgentGuardWatcher } from "./watch.js";
 
-const USAGE = `agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation|inspect-tool] [options]
+const USAGE = `agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation|inspect-tool|memory] [options]
 
 Commands:
   agentguard [file|-]            audit a single file or stdin
@@ -44,12 +46,13 @@ Commands:
   agentguard supply-chain [file] audit MCP servers & tool manifests (JSON) for poisoning & rug-pull
   agentguard delegation [file]   verify multi-agent delegation scopes, hops, handoff & token (JSON)
   agentguard inspect-tool [file] inspect a tool call JSON payload for injection, tier, path & fan-out policy
+  agentguard memory [file]       audit persistent agent memory entries (JSON) for poisoning, leaks & integrity
 
 Options:
   --target prompt|output         what is being audited (default: prompt)
   --schema <file.json>           validate text as JSON against this schema
   --config <file.json>           config with disable/failOn/policy/custom rules
-  --fail-on <severity>           low|medium|high|critical (default: low; high for supply-chain/delegation/inspect-tool)
+  --fail-on <severity>           low|medium|high|critical (default: low; high for supply-chain/delegation/inspect-tool/memory)
   --min-severity <severity>      retain only findings at or above severity
   --category <cat,...>           restrict audit to categories (injection,secret,pii,schema,supply-chain)
   --allow-pattern <regex>        allowlist regex pattern (repeatable)
@@ -71,14 +74,21 @@ Options:
   --trusted-server <name>        exempt trusted MCP server from non-critical advisories (repeatable)
   --allow-unpinned-runners       allow unpinned npx/uvx/bunx/pnpx runners in supply-chain audit
   --max-hops <n>                 maximum delegation hops permitted (delegation, default: 3)
-  --secret-key <key>             HMAC-SHA256 key for capability token verification (delegation)
+  --secret-key <key>             HMAC-SHA256 key for capability token / memory signature verification
   --require-token                require a signed capability token (delegation)
-  --now-ms <epochMs>             timestamp override for token expiration check (delegation)
+  --now-ms <epochMs>             timestamp override for token/signature expiration checks
   --tier <tier>                  session capability tier (untrusted|read_only|standard|privileged|admin)
   --allow-tool <name,...>        explicitly allowlisted tool names/patterns (inspect-tool, repeatable)
   --deny-tool <name,...>         explicitly denied tool names/patterns (inspect-tool, repeatable)
-  --max-batch <n>                maximum batch/array size cap (inspect-tool, default: 100)
+  --max-batch <n>                maximum batch/array size cap (inspect-tool/memory, default: 100)
   --max-limit <n>                maximum pagination limit cap (inspect-tool, default: 100)
+  --expected-tenant <id>         expected tenant ID for cross-tenant memory isolation (memory)
+  --expected-agent <id>          expected agent ID for cross-agent memory isolation (memory)
+  --allowed-namespace <ns,...>   allowed memory namespaces (memory, repeatable)
+  --require-provenance           require explicit source or author on memory entries (memory)
+  --require-signature            require valid HMAC-SHA256 signature on memory entries (memory)
+  --max-entry-bytes <n>          maximum UTF-8 byte size per memory entry (memory, default: 8192)
+  --max-namespace-entries <n>    maximum entries per memory namespace (memory, default: 500)
   --mcp                          launch Model Context Protocol (MCP) server over stdio
 
 Exit codes: 0 clean, 1 findings/gate failure, 2 usage error`;
@@ -147,6 +157,13 @@ export async function runCli(
         "deny-tool": { type: "string", multiple: true },
         "max-batch": { type: "string" },
         "max-limit": { type: "string" },
+        "expected-tenant": { type: "string" },
+        "expected-agent": { type: "string" },
+        "allowed-namespace": { type: "string", multiple: true },
+        "require-provenance": { type: "boolean", default: false },
+        "require-signature": { type: "boolean", default: false },
+        "max-entry-bytes": { type: "string" },
+        "max-namespace-entries": { type: "string" },
         mcp: { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
@@ -687,6 +704,142 @@ export async function runCli(
     return verdict.ok ? 0 : 1;
   }
 
+  // Persistent agent memory poisoning & integrity audit command
+  if (positionals[0] === "memory") {
+    const src = positionals[1] ?? "-";
+    let content = "";
+    try {
+      content = readSrc(src);
+    } catch (e) {
+      logErr(`Error reading memory input: ${(e as Error).message}`);
+      return 2;
+    }
+
+    let parsedInput: unknown;
+    try {
+      parsedInput = JSON.parse(content);
+    } catch (e) {
+      logErr(`Invalid memory JSON: ${(e as Error).message}`);
+      return 2;
+    }
+
+    let nowMs: number | undefined;
+    if (values["now-ms"] !== undefined) {
+      const parsedNow = Number(values["now-ms"]);
+      if (!Number.isFinite(parsedNow) || parsedNow < 0) {
+        logErr("Invalid --now-ms: expected a finite non-negative epoch millisecond number.");
+        return 2;
+      }
+      nowMs = parsedNow;
+    }
+
+    const parseNonNegInt = (raw: string | undefined, flagName: string): number | undefined | null => {
+      if (raw === undefined) return undefined;
+      const n = Number(raw);
+      if (!Number.isInteger(n) || n < 0) {
+        logErr(`Invalid ${flagName}: expected a non-negative integer.`);
+        return null;
+      }
+      return n;
+    };
+
+    const maxEntryBytes = parseNonNegInt(values["max-entry-bytes"], "--max-entry-bytes");
+    if (maxEntryBytes === null) return 2;
+    const maxNamespaceEntries = parseNonNegInt(
+      values["max-namespace-entries"],
+      "--max-namespace-entries",
+    );
+    if (maxNamespaceEntries === null) return 2;
+    const maxBatchEntries = parseNonNegInt(values["max-batch"], "--max-batch");
+    if (maxBatchEntries === null) return 2;
+
+    const allowedNamespaces = values["allowed-namespace"]?.length
+      ? values["allowed-namespace"]
+          .flatMap((v) => v.split(","))
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : undefined;
+
+    const memoryFailOn = (values["fail-on"] ?? cfg.failOn ?? "high") as Severity;
+    const memoryOpts: MemoryGuardOptions = {
+      failOn: memoryFailOn,
+      ...(values["expected-tenant"] !== undefined
+        ? { expectedTenantId: values["expected-tenant"] }
+        : {}),
+      ...(values["expected-agent"] !== undefined
+        ? { expectedAgentId: values["expected-agent"] }
+        : {}),
+      ...(allowedNamespaces !== undefined ? { allowedNamespaces } : {}),
+      ...(values["require-provenance"] ? { requireProvenance: true } : {}),
+      ...(values["require-signature"] ? { requireIntegritySignature: true } : {}),
+      ...(values["secret-key"] !== undefined ? { secretKey: values["secret-key"] } : {}),
+      ...(maxEntryBytes !== undefined ? { maxEntryBytes } : {}),
+      ...(maxNamespaceEntries !== undefined
+        ? { maxEntriesPerNamespace: maxNamespaceEntries }
+        : {}),
+      ...(maxBatchEntries !== undefined ? { maxBatchEntries } : {}),
+      ...(nowMs !== undefined ? { nowMs } : {}),
+      auditOptions: { rules, disable, policy },
+    };
+
+    try {
+      const isBatchArray = Array.isArray(parsedInput);
+      const isWrappedBatch =
+        !isBatchArray &&
+        parsedInput !== null &&
+        typeof parsedInput === "object" &&
+        Array.isArray((parsedInput as Record<string, unknown>).entries);
+
+      if (isBatchArray || isWrappedBatch) {
+        const entries = (
+          isBatchArray
+            ? parsedInput
+            : (parsedInput as { entries: MemoryEntryInput[] }).entries
+        ) as MemoryEntryInput[];
+        const report = auditMemoryBatch(entries, memoryOpts);
+
+        if (values.json) {
+          logOut(JSON.stringify(report, null, 2));
+        } else {
+          logOut("=== AgentGuard Memory Poisoning & Integrity Audit ===");
+          logOut(
+            `Action: ${report.action.toUpperCase()} | Entries: ${report.totalEntries} | Allowed: ${report.allowedCount} | Warned: ${report.warnedCount} | Blocked: ${report.blockedCount}`,
+          );
+          logOut(`Summary: ${report.summary}`);
+          for (const res of report.results) {
+            for (const v of res.violations) {
+              logOut(`- [${v.severity.toUpperCase()}] (${res.id}) ${v.code} ${v.message}`);
+            }
+          }
+        }
+        return report.ok ? 0 : 1;
+      }
+
+      if (!parsedInput || typeof parsedInput !== "object") {
+        logErr("Memory JSON must be a memory entry object, an array of entries, or { entries: [...] }");
+        return 2;
+      }
+
+      const verdict = auditMemoryEntry(parsedInput as MemoryEntryInput, memoryOpts);
+      if (values.json) {
+        logOut(JSON.stringify(verdict, null, 2));
+      } else {
+        logOut("=== AgentGuard Memory Poisoning & Integrity Audit ===");
+        logOut(
+          `Action: ${verdict.action.toUpperCase()} | Entry: ${verdict.id} (${verdict.tier}) | Source: ${verdict.source} | Namespace: ${verdict.namespace}`,
+        );
+        logOut(`Summary: ${verdict.summary}`);
+        for (const v of verdict.violations) {
+          logOut(`- [${v.severity.toUpperCase()}] ${v.code} ${v.message}`);
+        }
+      }
+      return verdict.ok ? 0 : 1;
+    } catch (e) {
+      logErr(`Invalid memory entry payload: ${(e as Error).message}`);
+      return 2;
+    }
+  }
+
   // Policy-driven tool-call inspection command
   if (positionals[0] === "inspect-tool") {
     const src = positionals[1] ?? "-";
@@ -840,6 +993,142 @@ export async function runCli(
     }
 
     return verdict.ok ? 0 : 1;
+  }
+
+  // Persistent agent memory poisoning & integrity audit command
+  if (positionals[0] === "memory") {
+    const src = positionals[1] ?? "-";
+    let content = "";
+    try {
+      content = readSrc(src);
+    } catch (e) {
+      logErr(`Error reading memory input: ${(e as Error).message}`);
+      return 2;
+    }
+
+    let parsedInput: unknown;
+    try {
+      parsedInput = JSON.parse(content);
+    } catch (e) {
+      logErr(`Invalid memory JSON: ${(e as Error).message}`);
+      return 2;
+    }
+
+    let nowMs: number | undefined;
+    if (values["now-ms"] !== undefined) {
+      const parsedNow = Number(values["now-ms"]);
+      if (!Number.isFinite(parsedNow) || parsedNow < 0) {
+        logErr("Invalid --now-ms: expected a finite non-negative epoch millisecond number.");
+        return 2;
+      }
+      nowMs = parsedNow;
+    }
+
+    const parseNonNegInt = (raw: string | undefined, flagName: string): number | undefined | null => {
+      if (raw === undefined) return undefined;
+      const n = Number(raw);
+      if (!Number.isInteger(n) || n < 0) {
+        logErr(`Invalid ${flagName}: expected a non-negative integer.`);
+        return null;
+      }
+      return n;
+    };
+
+    const maxEntryBytes = parseNonNegInt(values["max-entry-bytes"], "--max-entry-bytes");
+    if (maxEntryBytes === null) return 2;
+    const maxNamespaceEntries = parseNonNegInt(
+      values["max-namespace-entries"],
+      "--max-namespace-entries",
+    );
+    if (maxNamespaceEntries === null) return 2;
+    const maxBatchEntries = parseNonNegInt(values["max-batch"], "--max-batch");
+    if (maxBatchEntries === null) return 2;
+
+    const allowedNamespaces = values["allowed-namespace"]?.length
+      ? values["allowed-namespace"]
+          .flatMap((v) => v.split(","))
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : undefined;
+
+    const memoryFailOn = (values["fail-on"] ?? cfg.failOn ?? "high") as Severity;
+    const memoryOpts: MemoryGuardOptions = {
+      failOn: memoryFailOn,
+      ...(values["expected-tenant"] !== undefined
+        ? { expectedTenantId: values["expected-tenant"] }
+        : {}),
+      ...(values["expected-agent"] !== undefined
+        ? { expectedAgentId: values["expected-agent"] }
+        : {}),
+      ...(allowedNamespaces !== undefined ? { allowedNamespaces } : {}),
+      ...(values["require-provenance"] ? { requireProvenance: true } : {}),
+      ...(values["require-signature"] ? { requireIntegritySignature: true } : {}),
+      ...(values["secret-key"] !== undefined ? { secretKey: values["secret-key"] } : {}),
+      ...(maxEntryBytes !== undefined ? { maxEntryBytes } : {}),
+      ...(maxNamespaceEntries !== undefined
+        ? { maxEntriesPerNamespace: maxNamespaceEntries }
+        : {}),
+      ...(maxBatchEntries !== undefined ? { maxBatchEntries } : {}),
+      ...(nowMs !== undefined ? { nowMs } : {}),
+      auditOptions: { rules, disable, policy },
+    };
+
+    try {
+      const isBatchArray = Array.isArray(parsedInput);
+      const isWrappedBatch =
+        !isBatchArray &&
+        parsedInput !== null &&
+        typeof parsedInput === "object" &&
+        Array.isArray((parsedInput as Record<string, unknown>).entries);
+
+      if (isBatchArray || isWrappedBatch) {
+        const entries = (
+          isBatchArray
+            ? parsedInput
+            : (parsedInput as { entries: MemoryEntryInput[] }).entries
+        ) as MemoryEntryInput[];
+        const report = auditMemoryBatch(entries, memoryOpts);
+
+        if (values.json) {
+          logOut(JSON.stringify(report, null, 2));
+        } else {
+          logOut("=== AgentGuard Memory Poisoning & Integrity Audit ===");
+          logOut(
+            `Action: ${report.action.toUpperCase()} | Entries: ${report.totalEntries} | Allowed: ${report.allowedCount} | Warned: ${report.warnedCount} | Blocked: ${report.blockedCount}`,
+          );
+          logOut(`Summary: ${report.summary}`);
+          for (const res of report.results) {
+            for (const v of res.violations) {
+              logOut(`- [${v.severity.toUpperCase()}] (${res.id}) ${v.code} ${v.message}`);
+            }
+          }
+        }
+        return report.ok ? 0 : 1;
+      }
+
+      if (!parsedInput || typeof parsedInput !== "object") {
+        logErr("Memory JSON must be a memory entry object, an array of entries, or { entries: [...] }");
+        return 2;
+      }
+
+      const verdict = auditMemoryEntry(parsedInput as MemoryEntryInput, memoryOpts);
+      if (values.json) {
+        logOut(JSON.stringify(verdict, null, 2));
+      } else {
+        logOut("=== AgentGuard Memory Poisoning & Integrity Audit ===");
+        logOut(
+          `Action: ${verdict.action.toUpperCase()} | Entry: ${verdict.id} (${verdict.tier}) | Source: ${verdict.source} | Namespace: ${verdict.namespace}`,
+        );
+        logOut(`Summary: ${verdict.summary}`);
+        for (const v of verdict.violations) {
+          logOut(`- [${v.severity.toUpperCase()}] ${v.code} ${v.message}`);
+        }
+      }
+      return verdict.ok ? 0 : 1;
+    } catch (e) {
+      logErr(`Invalid memory entry payload: ${(e as Error).message}`);
+      return 2;
+    }
   }
 
   const src = positionals[0] ?? "-";

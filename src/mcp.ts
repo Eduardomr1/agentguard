@@ -21,6 +21,8 @@ import type {
   ToolCallPolicyRequest,
   ToolOperationCategory,
 } from "./toolCallPolicyGuard.js";
+import { auditMemoryBatch, auditMemoryEntry } from "./memoryGuard.js";
+import type { MemoryEntryInput, MemoryGuardOptions } from "./memoryGuard.js";
 import type { Finding, Severity } from "./types.js";
 
 export interface JsonRpcRequest {
@@ -623,6 +625,79 @@ export const MCP_TOOLS = [
       required: ["toolName"],
     },
   },
+  {
+    name: "audit_memory",
+    description:
+      "Audit one or more persistent agent memory entries for behavioral override poisoning (MEM001), secret/PII leakage (MEM002), cross-tenant or untrusted-tier escalation (MEM003), quota/TTL abuse (MEM004), and protected-key or HMAC-SHA256 integrity violations (MEM005)",
+    inputSchema: {
+      type: "object",
+      properties: {
+        entry: {
+          type: "object",
+          description: "Single memory entry object { id?, key?, content, tier?, source?, namespace?, tenantId?, agentId?, ttlSeconds?, metadata?, signature? }",
+        },
+        entries: {
+          type: "array",
+          items: { type: "object" },
+          description: "Batch of memory entry objects to audit (provide either 'entry' or 'entries')",
+        },
+        expectedTenantId: {
+          type: "string",
+          description: "Expected tenantId for cross-tenant isolation enforcement (MEM003)",
+        },
+        expectedAgentId: {
+          type: "string",
+          description: "Expected agentId for cross-agent isolation enforcement (MEM003)",
+        },
+        allowedNamespaces: {
+          type: "array",
+          items: { type: "string" },
+          description: "Allowed memory namespace names (MEM003)",
+        },
+        requireProvenance: {
+          type: "boolean",
+          description: "Require explicit source or author provenance on entries (default: false)",
+        },
+        requireIntegritySignature: {
+          type: "boolean",
+          description: "Require a valid HMAC-SHA256 integrity signature on entries (default: false)",
+        },
+        secretKey: {
+          type: "string",
+          description: "HMAC-SHA256 secret key for verifying entry signatures (MEM005)",
+        },
+        maxEntryBytes: {
+          type: "number",
+          description: "Maximum UTF-8 byte size per entry (default: 8192)",
+        },
+        maxBatchEntries: {
+          type: "number",
+          description: "Maximum batch entry count (default: 100)",
+        },
+        maxEntriesPerNamespace: {
+          type: "number",
+          description: "Maximum entries permitted per namespace (default: 500)",
+        },
+        enforceUntrustedTtl: {
+          type: "boolean",
+          description: "Require bounded positive ttlSeconds for untrusted sources (default: true)",
+        },
+        maxUntrustedTtlSeconds: {
+          type: "number",
+          description: "Maximum ttlSeconds permitted for untrusted sources (default: 86400)",
+        },
+        nowMs: {
+          type: "number",
+          description: "Epoch ms timestamp override for deterministic signature expiration checks",
+        },
+        failOn: {
+          type: "string",
+          enum: ["low", "medium", "high", "critical"],
+          description: "Minimum severity triggering a 'block' action (default: high)",
+        },
+      },
+    },
+  },
 ];
 
 export class AgentGuardMcpServer {
@@ -954,6 +1029,10 @@ export class AgentGuardMcpServer {
 
     if (name === "verify_tool_call") {
       return this.handleVerifyToolCall(args);
+    }
+
+    if (name === "audit_memory") {
+      return this.handleAuditMemory(args);
     }
 
     if (typeof args.text !== "string") {
@@ -1580,6 +1659,128 @@ export class AgentGuardMcpServer {
       throw {
         code: JSON_RPC_ERRORS.INVALID_PARAMS,
         message: err?.message || "Invalid parameters for verify_tool_call",
+      };
+    }
+  }
+
+  private handleAuditMemory(
+    args: any,
+  ): { content: Array<{ type: "text"; text: string }> } {
+    const hasEntry = args.entry !== undefined;
+    const hasEntries = args.entries !== undefined;
+
+    if (!hasEntry && !hasEntries) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'entry' or 'entries' is required for audit_memory",
+      };
+    }
+    if (hasEntry && hasEntries) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Provide either 'entry' or 'entries' for audit_memory, not both",
+      };
+    }
+    if (hasEntry && (!args.entry || typeof args.entry !== "object" || Array.isArray(args.entry))) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'entry' must be a plain object",
+      };
+    }
+    if (hasEntries && !Array.isArray(args.entries)) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'entries' must be an array",
+      };
+    }
+
+    if (args.failOn !== undefined) {
+      const validSeverities = ["low", "medium", "high", "critical"];
+      if (typeof args.failOn !== "string" || !validSeverities.includes(args.failOn)) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: "Tool argument 'failOn' must be 'low', 'medium', 'high', or 'critical'",
+        };
+      }
+    }
+
+    if (
+      args.allowedNamespaces !== undefined &&
+      (!Array.isArray(args.allowedNamespaces) ||
+        !args.allowedNamespaces.every((ns: unknown) => typeof ns === "string"))
+    ) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'allowedNamespaces' must be an array of strings",
+      };
+    }
+
+    for (const numKey of [
+      "maxEntryBytes",
+      "maxBatchEntries",
+      "maxEntriesPerNamespace",
+      "maxUntrustedTtlSeconds",
+      "nowMs",
+    ] as const) {
+      if (
+        args[numKey] !== undefined &&
+        (typeof args[numKey] !== "number" || !Number.isFinite(args[numKey]))
+      ) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: `Tool argument '${numKey}' must be a finite number`,
+        };
+      }
+    }
+
+    const guardOptions: MemoryGuardOptions = {
+      ...(typeof args.expectedTenantId === "string"
+        ? { expectedTenantId: args.expectedTenantId }
+        : {}),
+      ...(typeof args.expectedAgentId === "string"
+        ? { expectedAgentId: args.expectedAgentId }
+        : {}),
+      ...(args.allowedNamespaces !== undefined
+        ? { allowedNamespaces: args.allowedNamespaces }
+        : {}),
+      ...(typeof args.requireProvenance === "boolean"
+        ? { requireProvenance: args.requireProvenance }
+        : {}),
+      ...(typeof args.requireIntegritySignature === "boolean"
+        ? { requireIntegritySignature: args.requireIntegritySignature }
+        : {}),
+      ...(typeof args.secretKey === "string" ? { secretKey: args.secretKey } : {}),
+      ...(args.maxEntryBytes !== undefined ? { maxEntryBytes: args.maxEntryBytes } : {}),
+      ...(args.maxBatchEntries !== undefined ? { maxBatchEntries: args.maxBatchEntries } : {}),
+      ...(args.maxEntriesPerNamespace !== undefined
+        ? { maxEntriesPerNamespace: args.maxEntriesPerNamespace }
+        : {}),
+      ...(args.enforceUntrustedTtl !== undefined
+        ? { enforceUntrustedTtl: Boolean(args.enforceUntrustedTtl) }
+        : {}),
+      ...(args.maxUntrustedTtlSeconds !== undefined
+        ? { maxUntrustedTtlSeconds: args.maxUntrustedTtlSeconds }
+        : {}),
+      ...(args.nowMs !== undefined ? { nowMs: args.nowMs } : {}),
+      ...(args.failOn !== undefined ? { failOn: args.failOn as Severity } : {}),
+    };
+
+    try {
+      const result = hasEntries
+        ? auditMemoryBatch(args.entries as MemoryEntryInput[], guardOptions)
+        : auditMemoryEntry(args.entry as MemoryEntryInput, guardOptions);
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(result),
+          },
+        ],
+      };
+    } catch (err: any) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: err?.message || "Invalid parameters for audit_memory",
       };
     }
   }
