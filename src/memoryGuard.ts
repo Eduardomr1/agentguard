@@ -696,7 +696,7 @@ function inspectSecretsAndPii(
     SENSITIVE_KEY_NAME_REGEX.test(entry.key) &&
     entry.content.trim().length > 0 &&
     !PLACEHOLDER_SECRET_REGEX.test(entry.content.trim()) &&
-    !leakFindings.some((f) => f.category === "secret")
+    !leakFindings.some((f) => f.category === "secret" && meetsSeverity(f.severity, "high"))
   ) {
     violations.push(
       makeViolation(

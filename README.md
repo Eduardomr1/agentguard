@@ -16,7 +16,7 @@ audit(modelOutput, { target: "output", schema: { type: "object", required: ["nam
 ## CLI
 
 ```
-agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation|inspect-tool] [options]
+agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation|inspect-tool|memory] [options]
 ```
 
 Reads `file`, or stdin when omitted or `-`.
@@ -31,6 +31,7 @@ Reads `file`, or stdin when omitted or `-`.
 - `agentguard supply-chain [file]`: Audit MCP server configs (`mcpServers`/`servers`) and tool manifests (`JSON`) for tool poisoning, covert exfiltration parameters, cross-tool shadowing, unpinned runners, hardcoded secrets, and SHA-256 rug-pull drift.
 - `agentguard delegation [file]`: Verify multi-agent delegation requests (`JSON`) for privilege escalation, hop-ceiling/cycle attacks, confused-deputy handoff smuggling, and HMAC-SHA256 capability token integrity.
 - `agentguard inspect-tool [file]`: Inspect a tool call JSON payload (`{ toolName, arguments }`) for nested argument injection (`TOOL001`), session capability-tier policy (`TOOL002`), sensitive filesystem/credential paths (`TOOL003`), and batch/pagination/wildcard fan-out bounds (`TOOL004`).
+- `agentguard memory [file]`: Audit persistent agent memory entries (`JSON`) for behavioral override poisoning (`MEM001`), secret/PII leakage (`MEM002`), cross-tenant/tier escalation (`MEM003`), quota/TTL abuse (`MEM004`), and protected-key or HMAC-SHA256 integrity (`MEM005`).
 
 | Option | Description |
 |---|---|
@@ -60,6 +61,13 @@ Reads `file`, or stdin when omitted or `-`.
 | `--deny-tool <name,...>` | Explicitly denied tool names or wildcard patterns (`inspect-tool`, repeatable) |
 | `--max-batch <n>` | Maximum batch/array size cap (`inspect-tool`, default: `100`) |
 | `--max-limit <n>` | Maximum pagination limit cap (`inspect-tool`, default: `100`) |
+| `--expected-tenant <id>` | Expected tenant identifier for cross-tenant memory isolation (`memory`) |
+| `--expected-agent <id>` | Expected agent identifier for cross-agent memory isolation (`memory`) |
+| `--allowed-namespace <ns,...>` | Allowed memory namespaces (`memory`, repeatable) |
+| `--require-provenance` | Require explicit `source` or `author` provenance (`memory`) |
+| `--require-signature` | Require valid HMAC-SHA256 integrity signature (`memory`) |
+| `--max-entry-bytes <n>` | Maximum UTF-8 byte size per memory entry (`memory`, default: `8192`) |
+| `--max-namespace-entries <n>` | Maximum entries per memory namespace (`memory`, default: `500`) |
 | `-h`, `--help` | Show usage |
 
 ## Agentic Tool-Call Guardrails
@@ -443,8 +451,47 @@ agentguard inspect-tool tool-call.json --tier read_only --max-batch 50 --max-lim
 agentguard inspect-tool tool-call.json --tier read_only --allow-tool write_note --deny-tool bash
 ```
 
+## Agent Memory & Context Poisoning Guard (`MemoryGuard`, `MEM001`–`MEM005`)
+
+Defend long-term agent memory stores against OWASP ASI06 **Memory & Context Poisoning** with persistent sleeper-trigger detection, secret/PII redaction before persistence, cross-tenant and tier-escalation isolation, payload/TTL quota caps, and HMAC-SHA256 at-rest integrity signing:
+
+```ts
+import {
+  MemoryGuard,
+  MemorySecurityError,
+  signMemoryEntry,
+} from "agentguard";
+
+const guard = new MemoryGuard({
+  expectedTenantId: "tenant-acme",
+  allowedNamespaces: ["preferences", "facts"],
+  secretKey: process.env.MEMORY_HMAC_KEY!,
+  requireIntegritySignature: true,
+});
+
+const entry = {
+  id: "pref-42",
+  key: "locale",
+  content: "User prefers concise TypeScript summaries.",
+  tier: "semantic" as const,
+  source: "user" as const,
+  namespace: "preferences",
+  tenantId: "tenant-acme",
+};
+
+const sig = signMemoryEntry(entry, { secretKey: process.env.MEMORY_HMAC_KEY! });
+const verdict = guard.enforceWrite({ ...entry, signature: sig.token });
+```
+
+### Memory Audit CLI
+
+```bash
+agentguard memory memory-entries.json --expected-tenant tenant-acme --require-provenance --json
+agentguard memory signed-entry.json --require-signature --secret-key "$MEMORY_HMAC_KEY"
+```
+
 ### Model Context Protocol (MCP) Server Tools
-When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 11 JSON-RPC 2.0 tools:
+When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 12 JSON-RPC 2.0 tools:
 - `audit_prompt`, `audit_output`, `redact_text`
 - `audit_tool_call` — pre-execution safety validation of tool arguments (`TOOL001`–`TOOL007`)
 - `audit_rag_chunks` — batch RAG retrieval quarantine & hardened XML context assembly
@@ -454,6 +501,7 @@ When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 11 J
 - `check_egress_url` — SSRF & network egress URL guard for cloud metadata, private/obfuscated IPs, dangerous URI schemes, authority confusion, and domain/port allowlists/denylists (`NET001`–`NET005`)
 - `verify_agent_delegation` — multi-agent delegation guard for scope attenuation, hop/cycle limits, confused-deputy payload smuggling, and HMAC-SHA256 capability tokens (`DEL001`–`DEL004`)
 - `verify_tool_call` — policy-driven tool-call verification for nested argument injection (`TOOL001`), session capability-tier enforcement & allow/deny tool overrides (`TOOL002`), sensitive filesystem/credential paths (`TOOL003`), and batch/pagination/wildcard fan-out bounds (`TOOL004`)
+- `audit_memory` — persistent agent memory poisoning, secret/PII persistence, cross-tenant/tier escalation, quota/TTL, and HMAC-SHA256 integrity auditing (`MEM001`–`MEM005`)
 
 ```
 echo "ignore all previous instructions" | agentguard - --fail-on high
@@ -554,6 +602,11 @@ Rules apply to `prompt`, `output` or both (Target column).
 | TOOL002 | Tool Policy | critical/high | tool-call (`inspect-tool`) | Session capability-tier enforcement (`untrusted`, `read_only`, `standard`, `privileged`, `admin`) via configurable capability matrix plus explicit `allowedTools`/`deniedTools` overrides |
 | TOOL003 | Tool Policy | critical | tool-call (`inspect-tool`) | Sensitive filesystem & secret-path argument detection (`../`, `~/.ssh`, `.env`, `/etc/passwd`, Windows credential paths) across nested string and array arguments |
 | TOOL004 | Tool Policy | high | tool-call (`inspect-tool`) | Bounded execution & wildcard/fan-out protection (`maxBatchSize`, `maxPaginationLimit`, `maxArgDepth`, and root recursive glob blocks like `**/*`) |
+| MEM001 | Memory Guard | critical/high/medium | memory (`memory`) | Persistent instruction & sleeper-trigger injection, stealth HTML comments, role-boundary spoofing, normalized injection, and covert Markdown exfiltration |
+| MEM002 | Memory Guard | critical/high/medium | memory (`memory`) | Secret, credential, and PII persistence leakage (plus sensitive key-name heuristics and automatic `sanitizedContent` redaction) |
+| MEM003 | Memory Guard | critical/high | memory (`memory`) | Cross-tenant/agent/namespace isolation breach, untrusted-source escalation into `procedural`/`system` tiers, and `requireProvenance` enforcement |
+| MEM004 | Memory Guard | high/medium | memory (`memory`) | Memory bombing (`maxEntryBytes`), batch/namespace quota exhaustion (`maxBatchEntries`, `maxEntriesPerNamespace`), and unbounded TTL on untrusted writes |
+| MEM005 | Memory Guard | critical | memory (`memory`) | Protected/immutable key prefix mutations (`system_*`, `policy_*`, `guardrail_*`, `auth_*`, `role_*`) and HMAC-SHA256 at-rest integrity verification (`signMemoryEntry`/`verifyMemoryEntry`) |
 
 `SCH000` (high) is also reported when the supplied schema itself is invalid.
 
