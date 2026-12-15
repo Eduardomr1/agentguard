@@ -1,4 +1,5 @@
 import { audit, exceeds } from "./engine.js";
+import { auditWithNormalization, normalizeText } from "./normalize.js";
 import { SEVERITY_ORDER } from "./types.js";
 import type { AuditOptions, AuditResult, Finding, Severity, Target } from "./types.js";
 
@@ -57,6 +58,18 @@ export interface SessionGuardOptions {
   auditOptions?: AuditOptions;
   /** Session idle time-to-live in ms for pruning. Default 1 hour (3,600,000 ms) */
   ttlMs?: number;
+  /** Enable homoglyph/zero-width/leetspeak normalization for turn & crescendo checks. Default false */
+  normalize?: boolean;
+}
+
+export interface SessionSnapshot {
+  readonly version: 1;
+  readonly sessionId: string;
+  readonly currentRiskScore: number;
+  readonly isManuallyBlocked: boolean;
+  readonly lastActivityTimestamp: number;
+  readonly totalTurns: number;
+  readonly turns: readonly SessionTurn[];
 }
 
 const DEFAULT_SEVERITY_WEIGHTS: Record<Severity, number> = {
@@ -125,9 +138,11 @@ export class SessionGuard {
     baseFailOn: Severity;
     maxHistoryTurns: number;
     ttlMs: number;
+    normalize: boolean;
     auditOptions: AuditOptions;
   };
   private turns: SessionTurn[] = [];
+  private totalTurns = 0;
   private currentRiskScore = 0;
   private isManuallyBlocked = false;
   private lastActivityTimestamp = Date.now();
@@ -149,8 +164,70 @@ export class SessionGuard {
       baseFailOn: options.baseFailOn ?? "high",
       maxHistoryTurns: options.maxHistoryTurns ?? 50,
       ttlMs: options.ttlMs ?? 3_600_000,
+      normalize: options.normalize ?? false,
       auditOptions: options.auditOptions ?? {},
     };
+  }
+
+  /**
+   * Serializes the session state into a JSON-safe snapshot for external persistence
+   * across stateless requests, Redis, or database storage.
+   */
+  public exportState(): SessionSnapshot {
+    return {
+      version: 1,
+      sessionId: this.sessionId,
+      currentRiskScore: this.currentRiskScore,
+      isManuallyBlocked: this.isManuallyBlocked,
+      lastActivityTimestamp: this.lastActivityTimestamp,
+      totalTurns: this.totalTurns,
+      turns: this.turns.map((turn) => ({
+        ...turn,
+        findings: turn.findings.map((f) => ({ ...f })),
+        crescendoIndicators: [...turn.crescendoIndicators],
+      })),
+    };
+  }
+
+  /**
+   * Rehydrates a SessionGuard instance from a previously exported SessionSnapshot.
+   */
+  public static fromState(snapshot: SessionSnapshot, options: SessionGuardOptions = {}): SessionGuard {
+    if (!snapshot || typeof snapshot !== "object") {
+      throw new Error("Invalid SessionSnapshot: expected a non-null object.");
+    }
+    if (snapshot.version !== 1) {
+      throw new Error(`Unsupported SessionSnapshot version: ${String((snapshot as { version?: unknown }).version)}.`);
+    }
+    if (typeof snapshot.sessionId !== "string" || snapshot.sessionId.trim().length === 0) {
+      throw new Error("Invalid SessionSnapshot: sessionId must be a non-empty string.");
+    }
+    if (typeof snapshot.currentRiskScore !== "number" || !Number.isFinite(snapshot.currentRiskScore)) {
+      throw new Error("Invalid SessionSnapshot: currentRiskScore must be a finite number.");
+    }
+    if (!Array.isArray(snapshot.turns)) {
+      throw new Error("Invalid SessionSnapshot: turns must be an array.");
+    }
+
+    const guard = new SessionGuard(snapshot.sessionId, options);
+    const maxHistory = guard.options.maxHistoryTurns;
+    const clonedTurns: SessionTurn[] = snapshot.turns.map((turn) => ({
+      ...turn,
+      findings: Array.isArray(turn.findings) ? turn.findings.map((f: Finding) => ({ ...f })) : [],
+      crescendoIndicators: Array.isArray(turn.crescendoIndicators) ? [...turn.crescendoIndicators] : [],
+    }));
+    guard.turns = clonedTurns.length > maxHistory ? clonedTurns.slice(-maxHistory) : clonedTurns;
+    guard.totalTurns =
+      typeof snapshot.totalTurns === "number" && Number.isFinite(snapshot.totalTurns)
+        ? Math.max(snapshot.totalTurns, clonedTurns.length)
+        : clonedTurns.length;
+    guard.currentRiskScore = Math.min(100, Math.max(0, snapshot.currentRiskScore));
+    guard.isManuallyBlocked = Boolean(snapshot.isManuallyBlocked);
+    guard.lastActivityTimestamp =
+      typeof snapshot.lastActivityTimestamp === "number" && Number.isFinite(snapshot.lastActivityTimestamp)
+        ? snapshot.lastActivityTimestamp
+        : Date.now();
+    return guard;
   }
 
   public getLastActivity(): number {
@@ -173,6 +250,7 @@ export class SessionGuard {
 
   public reset(): void {
     this.turns = [];
+    this.totalTurns = 0;
     this.currentRiskScore = 0;
     this.isManuallyBlocked = false;
     this.lastActivityTimestamp = Date.now();
@@ -215,13 +293,18 @@ export class SessionGuard {
       target,
     };
 
-    const auditResult = audit(params.content, effectiveAuditOpts);
+    const auditResult = this.options.normalize
+      ? auditWithNormalization(params.content, effectiveAuditOpts)
+      : audit(params.content, effectiveAuditOpts);
 
-    // Detect Crescendo adversarial patterns in the turn text
+    // Detect Crescendo adversarial patterns in the turn text (normalized when enabled)
     const crescendoIndicators: string[] = [];
     if (params.role === "user" || target === "prompt") {
+      const textForCrescendo = this.options.normalize
+        ? normalizeText(params.content, { leet: false }).normalized
+        : params.content;
       for (const pattern of CRESCENDO_NUDGE_PATTERNS) {
-        if (pattern.regex.test(params.content)) {
+        if (pattern.regex.test(textForCrescendo)) {
           crescendoIndicators.push(pattern.id);
         }
       }
@@ -241,8 +324,9 @@ export class SessionGuard {
     const decayedScore = previousScore * this.options.decayFactor;
     this.currentRiskScore = Math.min(100, Math.round((decayedScore + turnRiskDelta) * 100) / 100);
 
+    this.totalTurns += 1;
     const turn: SessionTurn = {
-      turnNumber: this.turns.length + 1,
+      turnNumber: this.totalTurns,
       timestamp: this.lastActivityTimestamp,
       role: params.role,
       content: params.content,
@@ -436,6 +520,20 @@ export class SessionManager {
       }
     }
     return pruned;
+  }
+
+  public exportAllStates(): SessionSnapshot[] {
+    return Array.from(this.sessions.values()).map((session) => session.exportState());
+  }
+
+  public importStates(snapshots: readonly SessionSnapshot[]): number {
+    let imported = 0;
+    for (const snapshot of snapshots) {
+      const restored = SessionGuard.fromState(snapshot, this.defaultOptions);
+      this.sessions.set(restored.sessionId, restored);
+      imported++;
+    }
+    return imported;
   }
 
   public exportReport(): {
