@@ -71,6 +71,7 @@ function runAudit(
     rules: options.rules,
     disable: options.disable,
     schema: enableSchema ? options.schema : undefined,
+    policy: options.policy,
   });
   if (res.findings.length > 0) {
     options.onReport?.(target, res);

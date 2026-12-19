@@ -549,4 +549,35 @@ describe("LangChain Tool Call Guard (guardToolCall)", () => {
     expect(onReport).toHaveBeenCalledTimes(1);
     expect(onReport).toHaveBeenCalledWith("prompt", expect.objectContaining({ ok: false }));
   });
+
+  it("forwards GuardOptions.policy allowlists and severityOverrides in runnable, chat model, and tool adapters", async () => {
+    const rawModel: LangChainChatModel = {
+      invoke: vi.fn().mockResolvedValue({ content: "Allowed placeholder OK" }),
+    };
+    const model = wrapLangChainChatModel(rawModel, {
+      policy: {
+        allowlist: { values: [AWS_KEY] },
+      },
+    });
+    const chatRes = await model.invoke([{ role: "user", content: `Example key: ${AWS_KEY}` }]);
+    expect(chatRes.content).toBe("Allowed placeholder OK");
+
+    const runnable = createAgentGuardRunnable({
+      runnable: async (text: string) => `output ${text}`,
+      failOn: "critical",
+      policy: {
+        severityOverrides: { INJ001: "critical" },
+      },
+    });
+    await expect(runnable.invoke(INJECTION_PROMPT)).rejects.toBeInstanceOf(AgentGuardError);
+
+    const rawTool: LangChainTool = {
+      name: "echo",
+      invoke: vi.fn().mockResolvedValue("ok"),
+    };
+    const tool = guardToolCall(rawTool, {
+      policy: { allowlist: { values: [AWS_KEY] } },
+    });
+    await expect(tool.invoke!({ message: AWS_KEY })).resolves.toBe("ok");
+  });
 });
