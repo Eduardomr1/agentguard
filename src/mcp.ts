@@ -23,6 +23,8 @@ import type {
 } from "./toolCallPolicyGuard.js";
 import { auditMemoryBatch, auditMemoryEntry } from "./memoryGuard.js";
 import type { MemoryEntryInput, MemoryGuardOptions } from "./memoryGuard.js";
+import { evaluateShellBatch, evaluateShellCommand } from "./shellGuard.js";
+import type { ShellSandboxOptions, ShellSandboxProfile } from "./shellGuard.js";
 import type { Finding, Severity } from "./types.js";
 
 export interface JsonRpcRequest {
@@ -698,6 +700,99 @@ export const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: "inspect_shell_command",
+    description:
+      "Parse and sandbox-verify one or more shell commands for chaining/subshell/obfuscation (SH001), disallowed binaries/privilege escalation/inline execution (SH002), workspace escape & unsafe redirections (SH003), reverse shells & network egress (SH004), and secret exposure/complexity limits (SH005)",
+    inputSchema: {
+      type: "object",
+      properties: {
+        command: {
+          type: "string",
+          description: "Single shell command string to inspect (provide either 'command' or 'commands')",
+        },
+        commands: {
+          type: "array",
+          items: { type: "string" },
+          description: "Batch of shell command strings to inspect",
+        },
+        profile: {
+          type: "string",
+          enum: ["read_only", "workspace_rw", "strict", "unrestricted"],
+          description: "Sandbox capability profile (default: workspace_rw)",
+        },
+        workspaceRoot: {
+          type: "string",
+          description: "Workspace root directory for filesystem containment (SH003)",
+        },
+        allowedCommands: {
+          type: "array",
+          items: { type: "string" },
+          description: "Explicitly allowlisted command names or wildcard patterns",
+        },
+        deniedCommands: {
+          type: "array",
+          items: { type: "string" },
+          description: "Explicitly denied command names or wildcard patterns",
+        },
+        allowChaining: {
+          type: "boolean",
+          description: "Allow multi-command chaining operators (;, &&, ||, &, newline)",
+        },
+        allowPipes: {
+          type: "boolean",
+          description: "Allow shell piping (|)",
+        },
+        allowSubshells: {
+          type: "boolean",
+          description: "Allow $(...) / backtick / process substitutions (default: false)",
+        },
+        allowRedirections: {
+          type: "boolean",
+          description: "Allow shell I/O redirections (>, >>, <)",
+        },
+        allowNetwork: {
+          type: "boolean",
+          description: "Allow network utilities like curl/wget/ssh (default: false)",
+        },
+        allowPrivilegeEscalation: {
+          type: "boolean",
+          description: "Allow sudo/doas/su/chmod +s (default: false)",
+        },
+        allowInlineExecution: {
+          type: "boolean",
+          description: "Allow inline code execution flags such as node -e, python -c, bash -c (default: false)",
+        },
+        allowedDomains: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional egress domain allowlist for URLs inside shell commands",
+        },
+        blockedDomains: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional egress domain denylist for URLs inside shell commands",
+        },
+        maxCommandLength: {
+          type: "number",
+          description: "Maximum raw command string length (default: 4096)",
+        },
+        maxCommands: {
+          type: "number",
+          description: "Maximum parsed commands across chains/subshells (default: 12)",
+        },
+        maxPipelineStages: {
+          type: "number",
+          description: "Maximum stages in a single pipeline (default: 6)",
+        },
+        failOn: {
+          type: "string",
+          enum: ["low", "medium", "high", "critical"],
+          description: "Minimum severity triggering a 'block' action (default: high)",
+        },
+      },
+    },
+  },
 ];
 
 export class AgentGuardMcpServer {
@@ -1033,6 +1128,10 @@ export class AgentGuardMcpServer {
 
     if (name === "audit_memory") {
       return this.handleAuditMemory(args);
+    }
+
+    if (name === "inspect_shell_command") {
+      return this.handleInspectShellCommand(args);
     }
 
     if (typeof args.text !== "string") {
@@ -1783,6 +1882,133 @@ export class AgentGuardMcpServer {
         message: err?.message || "Invalid parameters for audit_memory",
       };
     }
+  }
+
+  private handleInspectShellCommand(
+    args: any,
+  ): { content: Array<{ type: "text"; text: string }> } {
+    const hasCommand = args.command !== undefined;
+    const hasCommands = args.commands !== undefined;
+
+    if (!hasCommand && !hasCommands) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'command' or 'commands' is required for inspect_shell_command",
+      };
+    }
+    if (hasCommand && hasCommands) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Provide either 'command' or 'commands' for inspect_shell_command, not both",
+      };
+    }
+    if (hasCommand && typeof args.command !== "string") {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'command' must be a string",
+      };
+    }
+    if (
+      hasCommands &&
+      (!Array.isArray(args.commands) || !args.commands.every((c: unknown) => typeof c === "string"))
+    ) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'commands' must be an array of strings",
+      };
+    }
+
+    const validProfiles = ["read_only", "workspace_rw", "strict", "unrestricted"];
+    if (
+      args.profile !== undefined &&
+      (typeof args.profile !== "string" || !validProfiles.includes(args.profile))
+    ) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message:
+          "Tool argument 'profile' must be 'read_only', 'workspace_rw', 'strict', or 'unrestricted'",
+      };
+    }
+
+    if (args.failOn !== undefined) {
+      const validSeverities = ["low", "medium", "high", "critical"];
+      if (typeof args.failOn !== "string" || !validSeverities.includes(args.failOn)) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: "Tool argument 'failOn' must be 'low', 'medium', 'high', or 'critical'",
+        };
+      }
+    }
+
+    for (const arrKey of [
+      "allowedCommands",
+      "deniedCommands",
+      "allowedDomains",
+      "blockedDomains",
+    ] as const) {
+      if (
+        args[arrKey] !== undefined &&
+        (!Array.isArray(args[arrKey]) || !args[arrKey].every((v: unknown) => typeof v === "string"))
+      ) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: `Tool argument '${arrKey}' must be an array of strings`,
+        };
+      }
+    }
+
+    for (const numKey of ["maxCommandLength", "maxCommands", "maxPipelineStages"] as const) {
+      if (
+        args[numKey] !== undefined &&
+        (typeof args[numKey] !== "number" || !Number.isFinite(args[numKey]) || args[numKey] < 0)
+      ) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: `Tool argument '${numKey}' must be a non-negative finite number`,
+        };
+      }
+    }
+
+    const sandboxOptions: ShellSandboxOptions = {
+      ...(args.profile !== undefined ? { profile: args.profile as ShellSandboxProfile } : {}),
+      ...(typeof args.workspaceRoot === "string" ? { workspaceRoot: args.workspaceRoot } : {}),
+      ...(args.allowedCommands !== undefined ? { allowedCommands: args.allowedCommands } : {}),
+      ...(args.deniedCommands !== undefined ? { deniedCommands: args.deniedCommands } : {}),
+      ...(typeof args.allowChaining === "boolean" ? { allowChaining: args.allowChaining } : {}),
+      ...(typeof args.allowPipes === "boolean" ? { allowPipes: args.allowPipes } : {}),
+      ...(typeof args.allowSubshells === "boolean" ? { allowSubshells: args.allowSubshells } : {}),
+      ...(typeof args.allowRedirections === "boolean"
+        ? { allowRedirections: args.allowRedirections }
+        : {}),
+      ...(typeof args.allowNetwork === "boolean" ? { allowNetwork: args.allowNetwork } : {}),
+      ...(typeof args.allowPrivilegeEscalation === "boolean"
+        ? { allowPrivilegeEscalation: args.allowPrivilegeEscalation }
+        : {}),
+      ...(typeof args.allowInlineExecution === "boolean"
+        ? { allowInlineExecution: args.allowInlineExecution }
+        : {}),
+      ...(args.allowedDomains !== undefined ? { allowedDomains: args.allowedDomains } : {}),
+      ...(args.blockedDomains !== undefined ? { blockedDomains: args.blockedDomains } : {}),
+      ...(args.maxCommandLength !== undefined ? { maxCommandLength: args.maxCommandLength } : {}),
+      ...(args.maxCommands !== undefined ? { maxCommands: args.maxCommands } : {}),
+      ...(args.maxPipelineStages !== undefined
+        ? { maxPipelineStages: args.maxPipelineStages }
+        : {}),
+      ...(args.failOn !== undefined ? { failOn: args.failOn as Severity } : {}),
+    };
+
+    const result = hasCommands
+      ? evaluateShellBatch(args.commands as string[], sandboxOptions)
+      : evaluateShellCommand(args.command as string, sandboxOptions);
+
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify(result),
+        },
+      ],
+    };
   }
 
   /**
