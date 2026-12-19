@@ -57,3 +57,4 @@ export * from "./toolCallPolicyGuard.js";
 export * from "./memoryGuard.js";
 export * from "./approvalGate.js";
 export * from "./promptDiff.js";
+export * from "./shellGuard.js";
