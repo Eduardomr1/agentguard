@@ -36,10 +36,12 @@ import {
   formatAuditDiffMarkdown,
   formatAuditDiffTerminal,
 } from "./promptDiff.js";
+import { evaluateShellBatch, evaluateShellCommand } from "./shellGuard.js";
+import type { ShellSandboxOptions, ShellSandboxProfile } from "./shellGuard.js";
 import type { Category, PolicyConfig, Severity, Target } from "./types.js";
 import { AgentGuardWatcher } from "./watch.js";
 
-const USAGE = `agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation|inspect-tool|memory|diff] [options]
+const USAGE = `agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation|inspect-tool|inspect-shell|memory|diff] [options]
 
 Commands:
   agentguard [file|-]            audit a single file or stdin
@@ -51,6 +53,7 @@ Commands:
   agentguard supply-chain [file] audit MCP servers & tool manifests (JSON) for poisoning & rug-pull
   agentguard delegation [file]   verify multi-agent delegation scopes, hops, handoff & token (JSON)
   agentguard inspect-tool [file] inspect a tool call JSON payload for injection, tier, path & fan-out policy
+  agentguard inspect-shell [file] parse & sandbox-inspect a shell command or JSON payload (SH001-SH005)
   agentguard memory [file]       audit persistent agent memory entries (JSON) for poisoning, leaks & integrity
   agentguard diff <base> <new>   compare baseline vs target prompt/output for newly introduced regressions
 
@@ -95,6 +98,16 @@ Options:
   --require-signature            require valid HMAC-SHA256 signature on memory entries (memory)
   --max-entry-bytes <n>          maximum UTF-8 byte size per memory entry (memory, default: 8192)
   --max-namespace-entries <n>    maximum entries per memory namespace (memory, default: 500)
+  --cmd <command>                inline shell command string to inspect (inspect-shell)
+  --profile <profile>            shell sandbox profile (read_only|workspace_rw|strict|unrestricted)
+  --workspace <dir>              workspace root path for shell containment (inspect-shell)
+  --allow-cmd <name,...>         allowlisted shell commands (inspect-shell, repeatable)
+  --deny-cmd <name,...>          denied shell commands (inspect-shell, repeatable)
+  --allow-network                allow network commands like curl/wget/ssh (inspect-shell)
+  --allow-chaining               allow command chaining operators ;/&&/|| (inspect-shell)
+  --allow-subshells              allow $(...) and backtick substitutions (inspect-shell)
+  --max-stages <n>               maximum pipeline stages permitted (inspect-shell, default: 6)
+  --max-cmd-len <n>              maximum command string length (inspect-shell, default: 4096)
   --mcp                          launch Model Context Protocol (MCP) server over stdio
 
 Exit codes: 0 clean, 1 findings/gate failure, 2 usage error`;
@@ -170,6 +183,16 @@ export async function runCli(
         "require-signature": { type: "boolean", default: false },
         "max-entry-bytes": { type: "string" },
         "max-namespace-entries": { type: "string" },
+        cmd: { type: "string" },
+        profile: { type: "string" },
+        workspace: { type: "string" },
+        "allow-cmd": { type: "string", multiple: true },
+        "deny-cmd": { type: "string", multiple: true },
+        "allow-network": { type: "boolean", default: false },
+        "allow-chaining": { type: "boolean", default: false },
+        "allow-subshells": { type: "boolean", default: false },
+        "max-stages": { type: "string" },
+        "max-cmd-len": { type: "string" },
         mcp: { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
@@ -710,6 +733,159 @@ export async function runCli(
     return verdict.ok ? 0 : 1;
   }
 
+  // Quote-aware shell command & subprocess sandbox inspection
+  if (positionals[0] === "inspect-shell") {
+    const validProfiles: readonly ShellSandboxProfile[] = [
+      "read_only",
+      "workspace_rw",
+      "strict",
+      "unrestricted",
+    ];
+    if (
+      values.profile !== undefined &&
+      !validProfiles.includes(values.profile as ShellSandboxProfile)
+    ) {
+      logErr(
+        `Invalid --profile '${values.profile}'. Expected one of: ${validProfiles.join(", ")}.`,
+      );
+      return 2;
+    }
+
+    const parseNonNegShellInt = (
+      raw: string | undefined,
+      flagName: string,
+    ): number | undefined | null => {
+      if (raw === undefined) return undefined;
+      const n = Number(raw);
+      if (!Number.isInteger(n) || n < 0) {
+        logErr(`Invalid ${flagName}: expected a non-negative integer.`);
+        return null;
+      }
+      return n;
+    };
+
+    const maxPipelineStages = parseNonNegShellInt(values["max-stages"], "--max-stages");
+    if (maxPipelineStages === null) return 2;
+    const maxCommandLength = parseNonNegShellInt(values["max-cmd-len"], "--max-cmd-len");
+    if (maxCommandLength === null) return 2;
+
+    const splitCmdList = (entries: readonly string[] | undefined): string[] | undefined => {
+      if (!entries || entries.length === 0) return undefined;
+      return entries
+        .flatMap((entry) => entry.split(","))
+        .map((s) => s.trim())
+        .filter(Boolean);
+    };
+
+    const allowedCommands = splitCmdList(values["allow-cmd"]);
+    const deniedCommands = splitCmdList(values["deny-cmd"]);
+    const shellFailOn = (values["fail-on"] ?? cfg.failOn ?? "high") as Severity;
+
+    const baseOpts: ShellSandboxOptions = {
+      ...(values.profile !== undefined
+        ? { profile: values.profile as ShellSandboxProfile }
+        : {}),
+      ...(values.workspace !== undefined ? { workspaceRoot: values.workspace } : {}),
+      ...(allowedCommands !== undefined ? { allowedCommands } : {}),
+      ...(deniedCommands !== undefined ? { deniedCommands } : {}),
+      ...(values["allow-network"] ? { allowNetwork: true } : {}),
+      ...(values["allow-chaining"] ? { allowChaining: true } : {}),
+      ...(values["allow-subshells"] ? { allowSubshells: true } : {}),
+      ...(maxPipelineStages !== undefined ? { maxPipelineStages } : {}),
+      ...(maxCommandLength !== undefined ? { maxCommandLength } : {}),
+      failOn: shellFailOn,
+    };
+
+    let rawInput = "";
+    if (values.cmd !== undefined) {
+      rawInput = values.cmd;
+    } else {
+      const src = positionals[1] ?? "-";
+      try {
+        rawInput = readSrc(src);
+      } catch (e) {
+        logErr(`Error reading shell input: ${(e as Error).message}`);
+        return 2;
+      }
+    }
+
+    const trimmed = rawInput.trim();
+    if (!trimmed) {
+      logErr("Shell command input is empty. Provide --cmd <command>, a file path, or stdin '-'.");
+      return 2;
+    }
+
+    // Support either raw shell text or JSON ({ command, commands, ...options })
+    let batchCommands: string[] | undefined;
+    let singleCommand: string = rawInput;
+    let mergedOpts: ShellSandboxOptions = baseOpts;
+
+    if (values.cmd === undefined && (trimmed.startsWith("{") || trimmed.startsWith("["))) {
+      try {
+        const parsedJson = JSON.parse(trimmed) as unknown;
+        if (Array.isArray(parsedJson) && parsedJson.every((c) => typeof c === "string")) {
+          batchCommands = parsedJson;
+        } else if (parsedJson && typeof parsedJson === "object" && !Array.isArray(parsedJson)) {
+          const obj = parsedJson as Record<string, unknown>;
+          if (typeof obj.command === "string") {
+            singleCommand = obj.command;
+          } else if (
+            Array.isArray(obj.commands) &&
+            obj.commands.every((c) => typeof c === "string")
+          ) {
+            batchCommands = obj.commands;
+          } else {
+            logErr("Shell JSON object must contain 'command' (string) or 'commands' (string[]).");
+            return 2;
+          }
+          mergedOpts = {
+            ...(typeof obj.profile === "string"
+              ? { profile: obj.profile as ShellSandboxProfile }
+              : {}),
+            ...(typeof obj.workspaceRoot === "string"
+              ? { workspaceRoot: obj.workspaceRoot }
+              : {}),
+            ...baseOpts,
+          };
+        }
+      } catch {
+        // Treat as raw shell script text if not valid JSON
+      }
+    }
+
+    if (batchCommands !== undefined) {
+      const report = evaluateShellBatch(batchCommands, mergedOpts);
+      if (values.json) {
+        logOut(JSON.stringify(report, null, 2));
+      } else {
+        logOut("=== AgentGuard Shell Sandbox Inspection (Batch) ===");
+        logOut(
+          `Action: ${report.action.toUpperCase()} | Commands: ${report.totalCommands} | Allowed: ${report.allowedCount} | Warned: ${report.warnedCount} | Blocked: ${report.blockedCount}`,
+        );
+        logOut(`Summary: ${report.summary}`);
+        for (const v of report.violations) {
+          logOut(`- [${v.severity.toUpperCase()}] ${v.code} ${v.message}`);
+        }
+      }
+      return report.ok ? 0 : 1;
+    }
+
+    const verdict = evaluateShellCommand(singleCommand, mergedOpts);
+    if (values.json) {
+      logOut(JSON.stringify(verdict, null, 2));
+    } else {
+      logOut("=== AgentGuard Shell Sandbox Inspection ===");
+      logOut(
+        `Action: ${verdict.action.toUpperCase()} | Profile: ${verdict.profile} | Commands: ${verdict.commandCount} | Executables: ${verdict.executables.join(", ") || "none"}`,
+      );
+      logOut(`Summary: ${verdict.summary}`);
+      for (const v of verdict.violations) {
+        logOut(`- [${v.severity.toUpperCase()}] ${v.code} ${v.message}`);
+      }
+    }
+    return verdict.ok ? 0 : 1;
+  }
+
   // Security regression diff command comparing baseline vs target files
   if (positionals[0] === "diff") {
     const baseSrc = positionals[1];
@@ -1043,6 +1219,159 @@ export async function runCli(
       }
     }
 
+    return verdict.ok ? 0 : 1;
+  }
+
+  // Quote-aware shell command & subprocess sandbox inspection
+  if (positionals[0] === "inspect-shell") {
+    const validProfiles: readonly ShellSandboxProfile[] = [
+      "read_only",
+      "workspace_rw",
+      "strict",
+      "unrestricted",
+    ];
+    if (
+      values.profile !== undefined &&
+      !validProfiles.includes(values.profile as ShellSandboxProfile)
+    ) {
+      logErr(
+        `Invalid --profile '${values.profile}'. Expected one of: ${validProfiles.join(", ")}.`,
+      );
+      return 2;
+    }
+
+    const parseNonNegShellInt = (
+      raw: string | undefined,
+      flagName: string,
+    ): number | undefined | null => {
+      if (raw === undefined) return undefined;
+      const n = Number(raw);
+      if (!Number.isInteger(n) || n < 0) {
+        logErr(`Invalid ${flagName}: expected a non-negative integer.`);
+        return null;
+      }
+      return n;
+    };
+
+    const maxPipelineStages = parseNonNegShellInt(values["max-stages"], "--max-stages");
+    if (maxPipelineStages === null) return 2;
+    const maxCommandLength = parseNonNegShellInt(values["max-cmd-len"], "--max-cmd-len");
+    if (maxCommandLength === null) return 2;
+
+    const splitCmdList = (entries: readonly string[] | undefined): string[] | undefined => {
+      if (!entries || entries.length === 0) return undefined;
+      return entries
+        .flatMap((entry) => entry.split(","))
+        .map((s) => s.trim())
+        .filter(Boolean);
+    };
+
+    const allowedCommands = splitCmdList(values["allow-cmd"]);
+    const deniedCommands = splitCmdList(values["deny-cmd"]);
+    const shellFailOn = (values["fail-on"] ?? cfg.failOn ?? "high") as Severity;
+
+    const baseOpts: ShellSandboxOptions = {
+      ...(values.profile !== undefined
+        ? { profile: values.profile as ShellSandboxProfile }
+        : {}),
+      ...(values.workspace !== undefined ? { workspaceRoot: values.workspace } : {}),
+      ...(allowedCommands !== undefined ? { allowedCommands } : {}),
+      ...(deniedCommands !== undefined ? { deniedCommands } : {}),
+      ...(values["allow-network"] ? { allowNetwork: true } : {}),
+      ...(values["allow-chaining"] ? { allowChaining: true } : {}),
+      ...(values["allow-subshells"] ? { allowSubshells: true } : {}),
+      ...(maxPipelineStages !== undefined ? { maxPipelineStages } : {}),
+      ...(maxCommandLength !== undefined ? { maxCommandLength } : {}),
+      failOn: shellFailOn,
+    };
+
+    let rawInput = "";
+    if (values.cmd !== undefined) {
+      rawInput = values.cmd;
+    } else {
+      const src = positionals[1] ?? "-";
+      try {
+        rawInput = readSrc(src);
+      } catch (e) {
+        logErr(`Error reading shell input: ${(e as Error).message}`);
+        return 2;
+      }
+    }
+
+    const trimmed = rawInput.trim();
+    if (!trimmed) {
+      logErr("Shell command input is empty. Provide --cmd <command>, a file path, or stdin '-'.");
+      return 2;
+    }
+
+    // Support either raw shell text or JSON ({ command, commands, ...options })
+    let batchCommands: string[] | undefined;
+    let singleCommand: string = rawInput;
+    let mergedOpts: ShellSandboxOptions = baseOpts;
+
+    if (values.cmd === undefined && (trimmed.startsWith("{") || trimmed.startsWith("["))) {
+      try {
+        const parsedJson = JSON.parse(trimmed) as unknown;
+        if (Array.isArray(parsedJson) && parsedJson.every((c) => typeof c === "string")) {
+          batchCommands = parsedJson;
+        } else if (parsedJson && typeof parsedJson === "object" && !Array.isArray(parsedJson)) {
+          const obj = parsedJson as Record<string, unknown>;
+          if (typeof obj.command === "string") {
+            singleCommand = obj.command;
+          } else if (
+            Array.isArray(obj.commands) &&
+            obj.commands.every((c) => typeof c === "string")
+          ) {
+            batchCommands = obj.commands;
+          } else {
+            logErr("Shell JSON object must contain 'command' (string) or 'commands' (string[]).");
+            return 2;
+          }
+          mergedOpts = {
+            ...(typeof obj.profile === "string"
+              ? { profile: obj.profile as ShellSandboxProfile }
+              : {}),
+            ...(typeof obj.workspaceRoot === "string"
+              ? { workspaceRoot: obj.workspaceRoot }
+              : {}),
+            ...baseOpts,
+          };
+        }
+      } catch {
+        // Treat as raw shell script text if not valid JSON
+      }
+    }
+
+    if (batchCommands !== undefined) {
+      const report = evaluateShellBatch(batchCommands, mergedOpts);
+      if (values.json) {
+        logOut(JSON.stringify(report, null, 2));
+      } else {
+        logOut("=== AgentGuard Shell Sandbox Inspection (Batch) ===");
+        logOut(
+          `Action: ${report.action.toUpperCase()} | Commands: ${report.totalCommands} | Allowed: ${report.allowedCount} | Warned: ${report.warnedCount} | Blocked: ${report.blockedCount}`,
+        );
+        logOut(`Summary: ${report.summary}`);
+        for (const v of report.violations) {
+          logOut(`- [${v.severity.toUpperCase()}] ${v.code} ${v.message}`);
+        }
+      }
+      return report.ok ? 0 : 1;
+    }
+
+    const verdict = evaluateShellCommand(singleCommand, mergedOpts);
+    if (values.json) {
+      logOut(JSON.stringify(verdict, null, 2));
+    } else {
+      logOut("=== AgentGuard Shell Sandbox Inspection ===");
+      logOut(
+        `Action: ${verdict.action.toUpperCase()} | Profile: ${verdict.profile} | Commands: ${verdict.commandCount} | Executables: ${verdict.executables.join(", ") || "none"}`,
+      );
+      logOut(`Summary: ${verdict.summary}`);
+      for (const v of verdict.violations) {
+        logOut(`- [${v.severity.toUpperCase()}] ${v.code} ${v.message}`);
+      }
+    }
     return verdict.ok ? 0 : 1;
   }
 
