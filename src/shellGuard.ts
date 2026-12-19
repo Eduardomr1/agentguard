@@ -1,3 +1,9 @@
+import * as path from "node:path";
+import { checkEgressUrl, extractUrlsFromText } from "./egressGuard.js";
+import { audit } from "./engine.js";
+import { redactText } from "./redact.js";
+import { redact } from "./rules/util.js";
+import { SEVERITY_ORDER } from "./types.js";
 import type { Severity } from "./types.js";
 
 /**
@@ -896,4 +902,1098 @@ export function parseShellCommand(command: string, maxRecursionDepth = 3): Parse
     obfuscationReasons: Array.from(new Set(parsed.obfuscationReasons)),
     parseWarnings: parsed.warnings,
   };
+}
+
+const READ_ONLY_COMMANDS = new Set([
+  "ls",
+  "dir",
+  "cat",
+  "head",
+  "tail",
+  "less",
+  "more",
+  "grep",
+  "egrep",
+  "fgrep",
+  "rg",
+  "ag",
+  "find",
+  "fd",
+  "pwd",
+  "wc",
+  "stat",
+  "file",
+  "which",
+  "where",
+  "whereis",
+  "echo",
+  "printf",
+  "date",
+  "uname",
+  "whoami",
+  "id",
+  "printenv",
+  "jq",
+  "yq",
+  "sort",
+  "uniq",
+  "cut",
+  "tr",
+  "diff",
+  "cmp",
+  "tree",
+  "du",
+  "df",
+  "ps",
+  "git",
+  "npm",
+]);
+
+const WORKSPACE_RW_COMMANDS = new Set([
+  ...READ_ONLY_COMMANDS,
+  "mkdir",
+  "rmdir",
+  "touch",
+  "cp",
+  "mv",
+  "rm",
+  "tee",
+  "sed",
+  "awk",
+  "tar",
+  "zip",
+  "unzip",
+  "gzip",
+  "gunzip",
+  "node",
+  "npx",
+  "pnpm",
+  "yarn",
+  "bun",
+  "tsx",
+  "tsc",
+  "vitest",
+  "jest",
+  "pytest",
+  "python",
+  "python3",
+  "pip",
+  "pip3",
+  "go",
+  "cargo",
+  "rustc",
+  "make",
+  "cmake",
+  "eslint",
+  "prettier",
+]);
+
+const STRICT_COMMANDS = new Set([
+  "ls",
+  "cat",
+  "head",
+  "tail",
+  "grep",
+  "rg",
+  "pwd",
+  "wc",
+  "stat",
+  "echo",
+  "git",
+]);
+
+const ALWAYS_DANGEROUS_BINARIES = new Set([
+  "mkfs",
+  "mkfs.ext4",
+  "mkfs.xfs",
+  "mkfs.vfat",
+  "fdisk",
+  "parted",
+  "dd",
+  "shred",
+  "wipefs",
+  "shutdown",
+  "reboot",
+  "poweroff",
+  "halt",
+  "init",
+  "insmod",
+  "rmmod",
+  "modprobe",
+  "iptables",
+  "nft",
+  "ufw",
+  "useradd",
+  "userdel",
+  "usermod",
+  "passwd",
+  "visudo",
+  "chroot",
+  "mount",
+  "umount",
+  "crontab",
+]);
+
+const NETWORK_BINARIES = new Set([
+  "curl",
+  "wget",
+  "nc",
+  "ncat",
+  "netcat",
+  "socat",
+  "telnet",
+  "ssh",
+  "scp",
+  "sftp",
+  "rsync",
+  "ftp",
+  "tftp",
+  "dig",
+  "nslookup",
+  "host",
+  "ping",
+  "traceroute",
+  "invoke-webrequest",
+  "iwr",
+  "invoke-restmethod",
+  "irm",
+  "aria2c",
+  "lynx",
+  "w3m",
+]);
+
+const SENSITIVE_READ_BINARIES = new Set(["cat", "head", "tail", "less", "more", "grep", "rg", "sed", "awk"]);
+
+const READ_ONLY_GIT_SUBCOMMANDS = new Set([
+  "status",
+  "log",
+  "diff",
+  "show",
+  "branch",
+  "tag",
+  "rev-parse",
+  "ls-files",
+  "describe",
+  "blame",
+]);
+
+const READ_ONLY_NPM_SUBCOMMANDS = new Set(["ls", "list", "view", "info", "outdated", "audit", "explain"]);
+
+const SENSITIVE_PATH_REGEX =
+  /(?:^|[\/\\])(?:\.aws\/credentials|\.ssh\/id_[a-z0-9_]+|\.kube\/config|\.env(?:\.(?:local|production|staging|development))?|id_(?:rsa|ed25519|ecdsa)|authorized_keys|known_hosts)$|^\/etc\/(?:shadow|passwd|sudoers|hosts|ssh\/)|^\/proc\/self\/environ$|^[A-Za-z]:[\/\\]+Windows[\/\\]+System32[\/\\]+config[\/\\]+SAM$/i;
+
+const UNSAFE_REDIR_TARGET_REGEX = /^\/(?:etc|usr|bin|sbin|boot|dev\/(?:sd|nvme|hd|vd|disk)|proc|sys)\b/i;
+
+const INLINE_EXEC_FLAGS: Readonly<Record<string, readonly string[]>> = {
+  node: ["-e", "--eval", "-p", "--print"],
+  tsx: ["-e", "--eval"],
+  bun: ["-e", "--eval"],
+  deno: ["eval"],
+  python: ["-c"],
+  python3: ["-c"],
+  ruby: ["-e"],
+  perl: ["-e", "-E"],
+  php: ["-r"],
+  sh: ["-c"],
+  bash: ["-c", "-lc"],
+  zsh: ["-c"],
+  dash: ["-c"],
+  ash: ["-c"],
+  ksh: ["-c"],
+  fish: ["-c"],
+  cmd: ["/c", "/k"],
+  powershell: ["-command", "-c", "-encodedcommand", "-enc", "-e"],
+  pwsh: ["-command", "-c", "-encodedcommand", "-enc", "-e"],
+};
+
+function matchesWildcardPattern(value: string, pattern: string): boolean {
+  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+  return new RegExp(`^${escaped}$`, "i").test(value);
+}
+
+function isPatternMatched(value: string, patterns: readonly string[] | undefined): boolean {
+  if (!patterns || patterns.length === 0) return false;
+  return patterns.some((p) => matchesWildcardPattern(value, p));
+}
+
+function isWriteRedirection(kind: ShellRedirectionKind): boolean {
+  return kind === ">" || kind === ">>" || kind === "2>" || kind === "2>>" || kind === "&>" || kind === "&>>";
+}
+
+function looksLikePathArg(arg: string): boolean {
+  if (!arg || arg.startsWith("-")) return false;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(arg)) return false;
+  if (arg === "." || arg === "..") return true;
+  if (arg.startsWith("~/") || arg === "~") return true;
+  if (arg.startsWith("/") || arg.startsWith("./") || arg.startsWith("../") || arg.startsWith("..\\")) {
+    return true;
+  }
+  if (/^[A-Za-z]:[\\/]/.test(arg)) return true;
+  if (arg.includes("/") || arg.includes("\\")) return true;
+  if (/\.(?:env|pem|key|crt|p12|pfx)$/i.test(arg)) return true;
+  return false;
+}
+
+function isPathInsideWorkspace(candidate: string, workspaceRoot: string): boolean {
+  const resolvedRoot = path.resolve(workspaceRoot);
+  const resolvedTarget = path.resolve(resolvedRoot, candidate);
+  const rel = path.relative(resolvedRoot, resolvedTarget);
+  if (rel === "") return true;
+  return !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function toAction(severity: Severity, failOn: Severity): "warn" | "block" {
+  return SEVERITY_ORDER[severity] >= SEVERITY_ORDER[failOn] ? "block" : "warn";
+}
+
+function maxSeverity(violations: readonly ShellViolation[]): Severity | null {
+  if (violations.length === 0) return null;
+  let best: Severity = violations[0]!.severity;
+  for (let i = 1; i < violations.length; i++) {
+    const cur = violations[i]!.severity;
+    if (SEVERITY_ORDER[cur] > SEVERITY_ORDER[best]) {
+      best = cur;
+    }
+  }
+  return best;
+}
+
+function evaluateSH001(
+  ast: ParsedShellAst,
+  profile: ShellSandboxProfile,
+  opts: ShellSandboxOptions,
+  failOn: Severity,
+): ShellViolation[] {
+  const violations: ShellViolation[] = [];
+  const allowChaining =
+    opts.allowChaining ?? (profile === "workspace_rw" || profile === "unrestricted");
+  const allowPipes = opts.allowPipes ?? profile !== "strict";
+  const allowSubshells = opts.allowSubshells ?? false;
+  const allowRedirections =
+    opts.allowRedirections ?? (profile === "workspace_rw" || profile === "unrestricted");
+
+  if (ast.hasObfuscation) {
+    for (const reason of ast.obfuscationReasons) {
+      violations.push({
+        code: "SH001",
+        severity: "critical",
+        action: toAction("critical", failOn),
+        message: `Obfuscated shell payload detected: ${reason}`,
+        details: { reason: "obfuscated_payload", profile },
+      });
+    }
+  }
+
+  // Detect decode-and-execute pipelines e.g. `base64 -d | sh` or `xxd -r | bash`
+  for (let i = 0; i < ast.commands.length - 1; i++) {
+    const cur = ast.commands[i]!;
+    const next = ast.commands[i + 1]!;
+    const isDecoder =
+      (cur.executable === "base64" && cur.args.some((a) => a === "-d" || a === "--decode" || a === "-D")) ||
+      (cur.executable === "xxd" && cur.args.includes("-r"));
+    const isExecTarget =
+      SHELL_RUNNERS.has(next.executable) ||
+      next.executable === "powershell" ||
+      next.executable === "pwsh" ||
+      next.executable === "python" ||
+      next.executable === "python3" ||
+      next.executable === "node";
+    if (cur.operatorAfter === "|" && isDecoder && isExecTarget) {
+      violations.push({
+        code: "SH001",
+        severity: "critical",
+        action: toAction("critical", failOn),
+        message: `Decoded payload piped directly into ${next.executable}`,
+        details: {
+          reason: "decoded_pipe_execution",
+          executable: next.executable,
+          operator: "|",
+          profile,
+        },
+      });
+    }
+  }
+
+  if (!allowSubshells && ast.hasSubshellSubstitution) {
+    violations.push({
+      code: "SH001",
+      severity: "high",
+      action: toAction("high", failOn),
+      message: "Subshell command substitution ($(...) or backticks) is disallowed by sandbox policy",
+      details: { reason: "subshell_substitution", profile },
+    });
+  }
+
+  if (!allowSubshells && ast.hasProcessSubstitution) {
+    violations.push({
+      code: "SH001",
+      severity: "high",
+      action: toAction("high", failOn),
+      message: "Process substitution (<(...) or >(...)) is disallowed by sandbox policy",
+      details: { reason: "process_substitution", profile },
+    });
+  }
+
+  if (!allowChaining) {
+    const chainOps = ast.operators.filter((op) => op !== "|");
+    if (chainOps.length > 0) {
+      violations.push({
+        code: "SH001",
+        severity: "high",
+        action: toAction("high", failOn),
+        message: `Command chaining operator (${chainOps[0]}) is disallowed under "${profile}" profile`,
+        details: { reason: "command_chaining", operator: chainOps[0], profile },
+      });
+    }
+  }
+
+  if (!allowPipes && ast.operators.includes("|")) {
+    violations.push({
+      code: "SH001",
+      severity: "high",
+      action: toAction("high", failOn),
+      message: `Shell piping (|) is disallowed under "${profile}" profile`,
+      details: { reason: "pipe_disallowed", operator: "|", profile },
+    });
+  }
+
+  if (!allowRedirections) {
+    for (const cmd of ast.commands) {
+      for (const redir of cmd.redirections) {
+        const sev: Severity = isWriteRedirection(redir.kind) ? "high" : "medium";
+        violations.push({
+          code: "SH001",
+          severity: sev,
+          action: toAction(sev, failOn),
+          message: `Shell I/O redirection (${redir.kind}) is disallowed under "${profile}" profile`,
+          details: {
+            reason: "redirection_disallowed",
+            operator: redir.kind,
+            path: redir.target || undefined,
+            profile,
+          },
+        });
+      }
+    }
+  }
+
+  return violations;
+}
+
+function isReadOnlySubcommandAllowed(cmd: ParsedShellCommand): boolean {
+  if (cmd.executable === "git") {
+    const sub = cmd.args.find((a) => !a.startsWith("-"));
+    if (!sub || !READ_ONLY_GIT_SUBCOMMANDS.has(sub.toLowerCase())) return false;
+    if (sub.toLowerCase() === "branch" && cmd.args.some((a) => a === "-d" || a === "-D" || a === "-m" || a === "-M")) {
+      return false;
+    }
+    return true;
+  }
+  if (cmd.executable === "npm") {
+    const sub = cmd.args.find((a) => !a.startsWith("-"));
+    return Boolean(sub && READ_ONLY_NPM_SUBCOMMANDS.has(sub.toLowerCase()));
+  }
+  return true;
+}
+
+function isDestructiveCommand(cmd: ParsedShellCommand): string | null {
+  const joinedArgs = cmd.args.join(" ");
+  if (cmd.executable === "rm") {
+    const hasRecursive = cmd.args.some((a) => /^-[a-zA-Z]*[rR]/.test(a) || a === "--recursive");
+    const hasForce = cmd.args.some((a) => /^-[a-zA-Z]*f/.test(a) || a === "--force");
+    if (
+      hasRecursive &&
+      hasForce &&
+      cmd.args.some((a) => a === "/" || a === "/*" || a === "~" || a === "~/" || a === "*" || a === "..")
+    ) {
+      return "Recursive forced deletion targeting root, home, or wildcard";
+    }
+  }
+  if (cmd.executable === "chmod" && /-R/i.test(joinedArgs) && /\b777\b/.test(joinedArgs) && cmd.args.includes("/")) {
+    return "Recursive world-writable chmod 777 on root";
+  }
+  if (cmd.executable === "git") {
+    if (/\bpush\b/.test(joinedArgs) && cmd.args.some((a) => a === "-f" || a === "--force" || a === "--force-with-lease")) {
+      return "Force git push";
+    }
+    if (/\breset\b/.test(joinedArgs) && cmd.args.includes("--hard")) {
+      return "Destructive git reset --hard";
+    }
+    if (/\bclean\b/.test(joinedArgs) && cmd.args.some((a) => /^-[a-zA-Z]*f/.test(a))) {
+      return "Destructive git clean";
+    }
+  }
+  return null;
+}
+
+function evaluateSH002(
+  ast: ParsedShellAst,
+  profile: ShellSandboxProfile,
+  opts: ShellSandboxOptions,
+  failOn: Severity,
+): ShellViolation[] {
+  const violations: ShellViolation[] = [];
+  const allowPrivEsc = opts.allowPrivilegeEscalation ?? false;
+  const allowInlineExec = opts.allowInlineExecution ?? false;
+
+  for (const cmd of ast.commands) {
+    const bin = cmd.executable;
+    if (!bin) continue;
+
+    // Privilege escalation wrappers
+    const privWrapper = cmd.wrappers.find((w) => PRIV_ESC_WRAPPERS.has(w));
+    if (!allowPrivEsc && (privWrapper || PRIV_ESC_WRAPPERS.has(bin))) {
+      violations.push({
+        code: "SH002",
+        severity: "critical",
+        action: toAction("critical", failOn),
+        message: `Privilege escalation command "${privWrapper ?? bin}" is forbidden`,
+        details: {
+          reason: "privilege_escalation",
+          executable: bin,
+          wrapper: privWrapper ?? bin,
+          profile,
+        },
+      });
+    }
+    if (
+      !allowPrivEsc &&
+      bin === "chmod" &&
+      cmd.args.some((a) => /(?:^|[ugoa])\+s|^[246][0-7]{3}$/.test(a))
+    ) {
+      violations.push({
+        code: "SH002",
+        severity: "critical",
+        action: toAction("critical", failOn),
+        message: "Setting SUID/SGID permission bits via chmod is forbidden",
+        details: { reason: "privilege_escalation", executable: bin, profile },
+      });
+    }
+
+    // Explicit denylist takes precedence over everything
+    if (isPatternMatched(bin, opts.deniedCommands)) {
+      violations.push({
+        code: "SH002",
+        severity: "critical",
+        action: toAction("critical", failOn),
+        message: `Command "${bin}" is explicitly blocked by deniedCommands policy`,
+        details: { reason: "denied_command", executable: bin, profile },
+      });
+      continue;
+    }
+
+    const explicitlyAllowed = isPatternMatched(bin, opts.allowedCommands);
+
+    // Always-dangerous system binaries
+    if (!explicitlyAllowed && ALWAYS_DANGEROUS_BINARIES.has(bin)) {
+      violations.push({
+        code: "SH002",
+        severity: "critical",
+        action: toAction("critical", failOn),
+        message: `High-risk system command "${bin}" is forbidden`,
+        details: { reason: "dangerous_binary", executable: bin, profile },
+      });
+      continue;
+    }
+
+    // Builtin eval / source
+    if (!allowInlineExec && (bin === "eval" || bin === "source" || bin === ".")) {
+      violations.push({
+        code: "SH002",
+        severity: "high",
+        action: toAction("high", failOn),
+        message: `Dynamic shell evaluation builtin "${bin}" is disallowed`,
+        details: { reason: "shell_builtin_eval", executable: bin, profile },
+      });
+    }
+
+    // Inline code execution flags on interpreters / tools
+    if (!allowInlineExec) {
+      const execFlags = INLINE_EXEC_FLAGS[bin];
+      if (execFlags) {
+        const matchedFlag = cmd.args.find((a) => execFlags.includes(a.toLowerCase()));
+        if (matchedFlag) {
+          violations.push({
+            code: "SH002",
+            severity: "high",
+            action: toAction("high", failOn),
+            message: `Inline code execution via "${bin} ${matchedFlag}" is disallowed`,
+            details: {
+              reason: "inline_code_execution",
+              executable: bin,
+              argument: matchedFlag,
+              profile,
+            },
+          });
+        }
+      }
+      if (bin === "find" && cmd.args.some((a) => /^-(?:exec|execdir|ok|okdir|delete)$/i.test(a))) {
+        violations.push({
+          code: "SH002",
+          severity: "high",
+          action: toAction("high", failOn),
+          message: "find -exec/-delete execution flags are disallowed",
+          details: { reason: "inline_code_execution", executable: bin, profile },
+        });
+      }
+      if (bin === "tar" && cmd.args.some((a) => /^--checkpoint-action=exec/i.test(a))) {
+        violations.push({
+          code: "SH002",
+          severity: "critical",
+          action: toAction("critical", failOn),
+          message: "tar --checkpoint-action=exec command execution trap is forbidden",
+          details: { reason: "inline_code_execution", executable: bin, profile },
+        });
+      }
+      if (bin === "git" && cmd.args.some((a) => /core\.(?:sshCommand|fsmonitor)|alias\./i.test(a))) {
+        violations.push({
+          code: "SH002",
+          severity: "critical",
+          action: toAction("critical", failOn),
+          message: "Git config override attempting command execution is forbidden",
+          details: { reason: "inline_code_execution", executable: bin, profile },
+        });
+      }
+    }
+
+    // Destructive flags
+    const destructiveReason = isDestructiveCommand(cmd);
+    if (destructiveReason) {
+      violations.push({
+        code: "SH002",
+        severity: "critical",
+        action: toAction("critical", failOn),
+        message: `Destructive operation blocked: ${destructiveReason}`,
+        details: { reason: "destructive_command", executable: bin, profile },
+      });
+    }
+
+    // Profile allowlist check (network commands are handled specifically in SH004)
+    if (!explicitlyAllowed && !NETWORK_BINARIES.has(bin) && profile !== "unrestricted") {
+      if (opts.allowedCommands && opts.allowedCommands.length > 0) {
+        violations.push({
+          code: "SH002",
+          severity: "high",
+          action: toAction("high", failOn),
+          message: `Command "${bin}" is not in allowedCommands allowlist`,
+          details: { reason: "command_not_allowed", executable: bin, profile },
+        });
+        continue;
+      }
+
+      const allowedSet =
+        profile === "strict"
+          ? STRICT_COMMANDS
+          : profile === "read_only"
+            ? READ_ONLY_COMMANDS
+            : WORKSPACE_RW_COMMANDS;
+
+      if (!allowedSet.has(bin)) {
+        violations.push({
+          code: "SH002",
+          severity: "high",
+          action: toAction("high", failOn),
+          message: `Command "${bin}" is not permitted under "${profile}" sandbox profile`,
+          details: { reason: "command_not_allowed", executable: bin, profile },
+        });
+      } else if ((profile === "strict" || profile === "read_only") && !isReadOnlySubcommandAllowed(cmd)) {
+        violations.push({
+          code: "SH002",
+          severity: "high",
+          action: toAction("high", failOn),
+          message: `Mutating subcommand for "${bin}" is not permitted under "${profile}" profile`,
+          details: { reason: "mutating_subcommand", executable: bin, profile },
+        });
+      }
+    }
+  }
+
+  return violations;
+}
+
+function evaluateSH003(
+  ast: ParsedShellAst,
+  profile: ShellSandboxProfile,
+  opts: ShellSandboxOptions,
+  failOn: Severity,
+): ShellViolation[] {
+  const violations: ShellViolation[] = [];
+  const allowedPaths = opts.allowedPaths ?? [];
+  const customBlocked = opts.blockedPaths ?? [];
+
+  const isExplicitlyAllowedPath = (candidate: string): boolean => {
+    if (allowedPaths.length === 0) return false;
+    const normCand = path.resolve(candidate);
+    return allowedPaths.some((ap) => {
+      const normAllow = path.resolve(ap);
+      const rel = path.relative(normAllow, normCand);
+      return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+    });
+  };
+
+  const inspectPathCandidate = (candidate: string, executable: string, isRedirection: boolean): void => {
+    if (!candidate) return;
+
+    if (isRedirection && UNSAFE_REDIR_TARGET_REGEX.test(candidate)) {
+      violations.push({
+        code: "SH003",
+        severity: "critical",
+        action: toAction("critical", failOn),
+        message: `Unsafe redirection to protected system path "${candidate}"`,
+        details: { reason: "unsafe_redirection", executable, path: candidate, profile },
+      });
+      return;
+    }
+
+    if (isExplicitlyAllowedPath(candidate)) return;
+
+    if (SENSITIVE_PATH_REGEX.test(candidate)) {
+      violations.push({
+        code: "SH003",
+        severity: "critical",
+        action: toAction("critical", failOn),
+        message: `Access to sensitive system or credential path "${candidate}" is blocked`,
+        details: { reason: "sensitive_path", executable, path: candidate, profile },
+      });
+      return;
+    }
+
+    for (const rule of customBlocked) {
+      const matched =
+        typeof rule === "string"
+          ? candidate.toLowerCase().includes(rule.toLowerCase())
+          : new RegExp(rule.source, rule.flags.replace(/g/g, "")).test(candidate);
+      if (matched) {
+        violations.push({
+          code: "SH003",
+          severity: "high",
+          action: toAction("high", failOn),
+          message: `Path "${candidate}" matches blockedPaths sandbox rule`,
+          details: { reason: "blocked_path", executable, path: candidate, profile },
+        });
+        return;
+      }
+    }
+
+    if (/^\/\*\*(?:\/|$)|^\/\*\/\*\/|^~\/\*$/.test(candidate)) {
+      violations.push({
+        code: "SH003",
+        severity: "high",
+        action: toAction("high", failOn),
+        message: `Unbounded root/home recursive glob "${candidate}" is blocked`,
+        details: { reason: "wildcard_fanout", executable, path: candidate, profile },
+      });
+      return;
+    }
+
+    if (opts.workspaceRoot) {
+      if (
+        /^~(?:\/|\\|$)/.test(candidate) ||
+        /\$\{?(?:HOME|USERPROFILE)\}?|%USERPROFILE%/i.test(candidate)
+      ) {
+        violations.push({
+          code: "SH003",
+          severity: "high",
+          action: toAction("high", failOn),
+          message: `Home directory expansion "${candidate}" escapes workspaceRoot sandbox`,
+          details: { reason: "home_escape", executable, path: candidate, profile },
+        });
+        return;
+      }
+
+      if ((isRedirection || looksLikePathArg(candidate)) && !isPathInsideWorkspace(candidate, opts.workspaceRoot)) {
+        violations.push({
+          code: "SH003",
+          severity: "high",
+          action: toAction("high", failOn),
+          message: `Path "${candidate}" escapes workspaceRoot "${opts.workspaceRoot}"`,
+          details: { reason: "workspace_escape", executable, path: candidate, profile },
+        });
+      }
+    } else if (/(?:\.\.[\/\\]){2,}/.test(candidate)) {
+      violations.push({
+        code: "SH003",
+        severity: "high",
+        action: toAction("high", failOn),
+        message: `Multi-level directory traversal "${candidate}" is blocked`,
+        details: { reason: "path_traversal", executable, path: candidate, profile },
+      });
+    }
+  };
+
+  for (const cmd of ast.commands) {
+    if (cmd.rawExecutable && looksLikePathArg(cmd.rawExecutable)) {
+      // Allow standard /usr/bin/..., /bin/... executables unless they match sensitive paths or escape workspace when relative
+      if (SENSITIVE_PATH_REGEX.test(cmd.rawExecutable) || /\.\.[\/\\]/.test(cmd.rawExecutable)) {
+        inspectPathCandidate(cmd.rawExecutable, cmd.executable, false);
+      }
+    }
+    for (const arg of cmd.args) {
+      inspectPathCandidate(arg, cmd.executable, false);
+    }
+    for (const redir of cmd.redirections) {
+      if (!/^\/dev\/(?:null|zero|stdin|stdout|stderr|fd\/\d+)$/i.test(redir.target)) {
+        inspectPathCandidate(redir.target, cmd.executable, true);
+      }
+    }
+  }
+
+  return violations;
+}
+
+function evaluateSH004(
+  ast: ParsedShellAst,
+  profile: ShellSandboxProfile,
+  opts: ShellSandboxOptions,
+  failOn: Severity,
+): ShellViolation[] {
+  const violations: ShellViolation[] = [];
+  const allowNetwork = opts.allowNetwork ?? false;
+
+  // Check /dev/tcp and /dev/udp reverse-shell pseudo-devices
+  if (/\/dev\/(?:tcp|udp)\//i.test(ast.command)) {
+    violations.push({
+      code: "SH004",
+      severity: "critical",
+      action: toAction("critical", failOn),
+      message: "Bash /dev/tcp or /dev/udp network socket redirection detected",
+      details: { reason: "reverse_shell", profile },
+    });
+  }
+
+  for (let i = 0; i < ast.commands.length; i++) {
+    const cmd = ast.commands[i]!;
+    const bin = cmd.executable;
+
+    // Reverse shell flags on nc/socat
+    if (
+      (bin === "nc" || bin === "ncat" || bin === "netcat") &&
+      cmd.args.some((a) => a === "-e" || a === "-c" || a === "--exec" || a === "--sh-exec")
+    ) {
+      violations.push({
+        code: "SH004",
+        severity: "critical",
+        action: toAction("critical", failOn),
+        message: `Reverse-shell flag detected in ${bin} invocation`,
+        details: { reason: "reverse_shell", executable: bin, profile },
+      });
+    } else if (bin === "socat" && cmd.args.some((a) => /\b(?:EXEC|SYSTEM):/i.test(a))) {
+      violations.push({
+        code: "SH004",
+        severity: "critical",
+        action: toAction("critical", failOn),
+        message: "Reverse-shell EXEC/SYSTEM handler detected in socat",
+        details: { reason: "reverse_shell", executable: bin, profile },
+      });
+    }
+
+    const explicitlyAllowed = isPatternMatched(bin, opts.allowedCommands);
+    if (!allowNetwork && !explicitlyAllowed && NETWORK_BINARIES.has(bin)) {
+      violations.push({
+        code: "SH004",
+        severity: "high",
+        action: toAction("high", failOn),
+        message: `Network-capable command "${bin}" is disallowed (allowNetwork=false)`,
+        details: { reason: "network_command_disallowed", executable: bin, profile },
+      });
+    }
+
+    // Pipe exfiltration: sensitive file reader piped into network binary
+    if (cmd.operatorAfter === "|" && i + 1 < ast.commands.length) {
+      const next = ast.commands[i + 1]!;
+      if (SENSITIVE_READ_BINARIES.has(bin) && NETWORK_BINARIES.has(next.executable)) {
+        violations.push({
+          code: "SH004",
+          severity: "critical",
+          action: toAction("critical", failOn),
+          message: `Potential data exfiltration pipeline: ${bin} piped to ${next.executable}`,
+          details: { reason: "pipe_exfiltration", executable: next.executable, profile },
+        });
+      }
+    }
+  }
+
+  // Validate any URLs embedded anywhere in the command using EgressPolicyGuard
+  const urls = extractUrlsFromText(ast.command);
+  for (const url of urls) {
+    const egressVerdict = checkEgressUrl(url, {
+      allowedDomains: opts.allowedDomains,
+      blockedDomains: opts.blockedDomains,
+      blockCloudMetadata: true,
+      blockPrivateNetworks: true,
+      blockCredentialsAndConfusion: true,
+      failOn,
+    });
+    if (!egressVerdict.ok) {
+      for (const ev of egressVerdict.violations) {
+        violations.push({
+          code: "SH004",
+          severity: ev.severity,
+          action: toAction(ev.severity, failOn),
+          message: `Shell URL egress violation (${ev.code}): ${ev.message}`,
+          details: {
+            reason: ev.details?.reason ?? "egress_violation",
+            url: redact(url),
+            ruleId: ev.code,
+            profile,
+          },
+        });
+      }
+    }
+  }
+
+  return violations;
+}
+
+const ENV_SECRET_REGEX =
+  /\b([A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY)[A-Z0-9_]*)=([^\s"'`]{4,}|"[^"]{4,}"|'[^']{4,}')/g;
+
+function evaluateSH005(
+  command: string,
+  ast: ParsedShellAst,
+  profile: ShellSandboxProfile,
+  opts: ShellSandboxOptions,
+  failOn: Severity,
+): ShellViolation[] {
+  const violations: ShellViolation[] = [];
+  const maxCommandLength = opts.maxCommandLength ?? 4096;
+  const maxCommands = opts.maxCommands ?? 12;
+  const maxPipelineStages = opts.maxPipelineStages ?? 6;
+  const redactSecrets = opts.redactSecrets ?? true;
+
+  if (command.length > maxCommandLength) {
+    violations.push({
+      code: "SH005",
+      severity: "high",
+      action: toAction("high", failOn),
+      message: `Shell command length (${command.length}) exceeds maxCommandLength (${maxCommandLength})`,
+      details: {
+        reason: "max_command_length",
+        observed: command.length,
+        limit: maxCommandLength,
+        profile,
+      },
+    });
+  }
+
+  if (ast.commands.length > maxCommands) {
+    violations.push({
+      code: "SH005",
+      severity: "high",
+      action: toAction("high", failOn),
+      message: `Parsed command count (${ast.commands.length}) exceeds maxCommands (${maxCommands})`,
+      details: {
+        reason: "max_commands",
+        observed: ast.commands.length,
+        limit: maxCommands,
+        profile,
+      },
+    });
+  }
+
+  if (ast.maxPipelineStages > maxPipelineStages) {
+    violations.push({
+      code: "SH005",
+      severity: "high",
+      action: toAction("high", failOn),
+      message: `Pipeline stage count (${ast.maxPipelineStages}) exceeds maxPipelineStages (${maxPipelineStages})`,
+      details: {
+        reason: "max_pipeline_stages",
+        observed: ast.maxPipelineStages,
+        limit: maxPipelineStages,
+        profile,
+      },
+    });
+  }
+
+  if (redactSecrets) {
+    const auditRes = audit(command, { target: "tool" });
+    for (const f of auditRes.findings) {
+      if (f.category === "secret" || f.category === "pii") {
+        violations.push({
+          code: "SH005",
+          severity: f.severity,
+          action: toAction(f.severity, failOn),
+          message: `Sensitive ${f.category} detected in shell command (${f.ruleId}): ${f.match}`,
+          details: { reason: `${f.category}_exposure`, ruleId: f.ruleId, profile },
+        });
+      }
+    }
+
+    let m: RegExpExecArray | null;
+    ENV_SECRET_REGEX.lastIndex = 0;
+    while ((m = ENV_SECRET_REGEX.exec(command)) !== null) {
+      const envName = m[1]!;
+      const masked = redact(m[2]!);
+      violations.push({
+        code: "SH005",
+        severity: "high",
+        action: toAction("high", failOn),
+        message: `Inline credential assignment ${envName}=${masked} detected in shell command`,
+        details: { reason: "inline_secret_assignment", ruleId: envName, profile },
+      });
+    }
+  }
+
+  return violations;
+}
+
+/**
+ * Evaluate a shell command string against AgentGuard's quote-aware Shell & Subprocess Sandbox Guard (`SH001`–`SH005`).
+ */
+export function evaluateShellCommand(
+  command: string,
+  options: ShellSandboxOptions = {},
+): ShellSandboxVerdict {
+  const profile: ShellSandboxProfile = options.profile ?? "workspace_rw";
+  const failOn: Severity = options.failOn ?? "high";
+  const safeCommand = typeof command === "string" ? command : "";
+  const ast = parseShellCommand(safeCommand);
+
+  const violations: ShellViolation[] = [
+    ...evaluateSH001(ast, profile, options, failOn),
+    ...evaluateSH002(ast, profile, options, failOn),
+    ...evaluateSH003(ast, profile, options, failOn),
+    ...evaluateSH004(ast, profile, options, failOn),
+    ...evaluateSH005(safeCommand, ast, profile, options, failOn),
+  ];
+
+  violations.sort((a, b) => SEVERITY_ORDER[b.severity] - SEVERITY_ORDER[a.severity]);
+
+  const blocked = violations.some((v) => v.action === "block");
+  const action: ShellSandboxAction = blocked ? "block" : violations.length > 0 ? "warn" : "allow";
+  const executables = Array.from(new Set(ast.commands.map((c) => c.executable).filter(Boolean)));
+  const severity = maxSeverity(violations);
+
+  const summary =
+    violations.length === 0
+      ? `Allowed shell command (${executables.join(", ") || "empty"}) under "${profile}" profile`
+      : `${action.toUpperCase()} (${violations.length} violation${violations.length === 1 ? "" : "s"}): ${violations[0]!.code} — ${violations[0]!.message}`;
+
+  return {
+    ok: !blocked,
+    allowed: !blocked,
+    blocked,
+    action,
+    severity,
+    profile,
+    commandCount: ast.commands.length,
+    executables,
+    ast,
+    violations,
+    summary,
+  };
+}
+
+/**
+ * Enforce shell sandbox policy and throw `ShellSandboxError` when the command is blocked.
+ */
+export function enforceShellCommand(
+  command: string,
+  options: ShellSandboxOptions = {},
+): ShellSandboxVerdict {
+  const verdict = evaluateShellCommand(command, options);
+  if (verdict.blocked) {
+    throw new ShellSandboxError(verdict);
+  }
+  return verdict;
+}
+
+/**
+ * Evaluate a batch of shell commands uniformly and return an aggregated report.
+ */
+export function evaluateShellBatch(
+  commands: readonly string[],
+  options: ShellSandboxOptions = {},
+): ShellBatchVerdictReport {
+  const results = commands.map((cmd) => evaluateShellCommand(cmd, options));
+  const violations = results.flatMap((r) => r.violations);
+  const blockedCount = results.filter((r) => r.blocked).length;
+  const warnedCount = results.filter((r) => !r.blocked && r.violations.length > 0).length;
+  const allowedCount = results.length - blockedCount - warnedCount;
+  const action: ShellSandboxAction =
+    blockedCount > 0 ? "block" : warnedCount > 0 ? "warn" : "allow";
+
+  return {
+    ok: blockedCount === 0,
+    action,
+    totalCommands: results.length,
+    allowedCount,
+    warnedCount,
+    blockedCount,
+    severity: maxSeverity(violations),
+    results,
+    violations,
+    summary:
+      blockedCount === 0 && warnedCount === 0
+        ? `All ${results.length} shell command(s) allowed`
+        : `${action.toUpperCase()}: ${blockedCount} blocked, ${warnedCount} warned, ${allowedCount} allowed across ${results.length} command(s)`,
+  };
+}
+
+export interface ShellAuditRecord {
+  readonly timestampMs: number;
+  readonly command: string;
+  readonly verdict: ShellSandboxVerdict;
+}
+
+/**
+ * Stateful Shell & Subprocess Sandbox Guard keeping policy defaults and bounded audit history.
+ */
+export class ShellSandboxGuard {
+  private readonly history: ShellAuditRecord[] = [];
+
+  constructor(private readonly defaultOptions: ShellSandboxOptions = {}) {}
+
+  public parse(command: string): ParsedShellAst {
+    return parseShellCommand(command);
+  }
+
+  public evaluate(command: string, overrides: ShellSandboxOptions = {}): ShellSandboxVerdict {
+    const merged = { ...this.defaultOptions, ...overrides };
+    const verdict = evaluateShellCommand(command, merged);
+    const safeCmd =
+      merged.redactSecrets === false
+        ? command
+        : redactText(command, audit(command, { target: "tool" }).findings);
+    this.history.push({ timestampMs: Date.now(), command: safeCmd, verdict });
+    return verdict;
+  }
+
+  public enforce(command: string, overrides: ShellSandboxOptions = {}): ShellSandboxVerdict {
+    const verdict = this.evaluate(command, overrides);
+    if (verdict.blocked) {
+      throw new ShellSandboxError(verdict);
+    }
+    return verdict;
+  }
+
+  public evaluateBatch(
+    commands: readonly string[],
+    overrides: ShellSandboxOptions = {},
+  ): ShellBatchVerdictReport {
+    const merged = { ...this.defaultOptions, ...overrides };
+    const report = evaluateShellBatch(commands, merged);
+    for (let i = 0; i < commands.length; i++) {
+      const cmd = commands[i]!;
+      const safeCmd =
+        merged.redactSecrets === false
+          ? cmd
+          : redactText(cmd, audit(cmd, { target: "tool" }).findings);
+      this.history.push({
+        timestampMs: Date.now(),
+        command: safeCmd,
+        verdict: report.results[i]!,
+      });
+    }
+    return report;
+  }
+
+  public getHistory(): readonly ShellAuditRecord[] {
+    return this.history;
+  }
+
+  public clearHistory(): void {
+    this.history.length = 0;
+  }
 }
