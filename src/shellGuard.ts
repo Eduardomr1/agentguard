@@ -1807,17 +1807,18 @@ function evaluateSH005(
   }
 
   if (redactSecrets) {
-    const auditRes = audit(command, { target: "tool" });
+    const auditRes = audit(command, {
+      target: "prompt",
+      policy: { categories: ["secret", "pii"] },
+    });
     for (const f of auditRes.findings) {
-      if (f.category === "secret" || f.category === "pii") {
-        violations.push({
-          code: "SH005",
-          severity: f.severity,
-          action: toAction(f.severity, failOn),
-          message: `Sensitive ${f.category} detected in shell command (${f.ruleId}): ${f.match}`,
-          details: { reason: `${f.category}_exposure`, ruleId: f.ruleId, profile },
-        });
-      }
+      violations.push({
+        code: "SH005",
+        severity: f.severity,
+        action: toAction(f.severity, failOn),
+        message: `Sensitive ${f.category} detected in shell command (${f.ruleId}): ${f.match}`,
+        details: { reason: `${f.category}_exposure`, ruleId: f.ruleId, profile },
+      });
     }
 
     let m: RegExpExecArray | null;
@@ -1955,7 +1956,11 @@ export class ShellSandboxGuard {
     const safeCmd =
       merged.redactSecrets === false
         ? command
-        : redactText(command, audit(command, { target: "tool" }).findings);
+        : redactText(
+            command,
+            audit(command, { target: "prompt", policy: { categories: ["secret", "pii"] } })
+              .findings,
+          );
     this.history.push({ timestampMs: Date.now(), command: safeCmd, verdict });
     return verdict;
   }
@@ -1979,7 +1984,11 @@ export class ShellSandboxGuard {
       const safeCmd =
         merged.redactSecrets === false
           ? cmd
-          : redactText(cmd, audit(cmd, { target: "tool" }).findings);
+          : redactText(
+              cmd,
+              audit(cmd, { target: "prompt", policy: { categories: ["secret", "pii"] } })
+                .findings,
+            );
       this.history.push({
         timestampMs: Date.now(),
         command: safeCmd,
