@@ -58,3 +58,4 @@ export * from "./memoryGuard.js";
 export * from "./approvalGate.js";
 export * from "./promptDiff.js";
 export * from "./shellGuard.js";
+export * from "./promptBoundaryGuard.js";
