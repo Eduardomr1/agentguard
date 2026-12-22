@@ -59,3 +59,4 @@ export * from "./approvalGate.js";
 export * from "./promptDiff.js";
 export * from "./shellGuard.js";
 export * from "./promptBoundaryGuard.js";
+export * from "./patchGuard.js";
