@@ -25,6 +25,8 @@ import { auditMemoryBatch, auditMemoryEntry } from "./memoryGuard.js";
 import type { MemoryEntryInput, MemoryGuardOptions } from "./memoryGuard.js";
 import { evaluateShellBatch, evaluateShellCommand } from "./shellGuard.js";
 import type { ShellSandboxOptions, ShellSandboxProfile } from "./shellGuard.js";
+import { auditPatch } from "./patchGuard.js";
+import type { CodePatchGuardOptions } from "./patchGuard.js";
 import type { Finding, Severity } from "./types.js";
 
 export interface JsonRpcRequest {
@@ -793,6 +795,65 @@ export const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: "audit_code_patch",
+    description:
+      "Audit a unified diff / AI-generated code patch for path traversal & sensitive file mutation (PATCH001), dangerous execution sinks/XSS/deserialization/backdoors (PATCH002), hardcoded secrets (PATCH003), security-control weakening (PATCH004), blast-radius & hygiene quotas (PATCH005), and manifest dependency/install-hook injection (PATCH006)",
+    inputSchema: {
+      type: "object",
+      properties: {
+        diff: {
+          type: "string",
+          description: "Unified diff text (git diff or diff -u) to audit",
+        },
+        workspaceRoot: {
+          type: "string",
+          description: "Optional workspace root directory for validating absolute paths (PATCH001)",
+        },
+        allowCiChanges: {
+          type: "boolean",
+          description: "Allow modifications to CI/CD workflow files such as .github/workflows/* (default: false)",
+        },
+        allowedPathPrefixes: {
+          type: "array",
+          items: { type: "string" },
+          description: "Allowlisted path prefixes restricting modified files (PATCH005) and exempting matched paths (PATCH001)",
+        },
+        deniedPathPatterns: {
+          type: "array",
+          items: { type: "string" },
+          description: "Denied path glob/prefix/substring patterns enforced by PATCH005",
+        },
+        maxFilesChanged: {
+          type: "number",
+          description: "Maximum number of files modified in a single patch (default: 25)",
+        },
+        maxAddedLines: {
+          type: "number",
+          description: "Maximum total added lines across the patch (default: 1000)",
+        },
+        maxDeletedLines: {
+          type: "number",
+          description: "Maximum total deleted lines across the patch (default: 1000)",
+        },
+        blockBinaryPatches: {
+          type: "boolean",
+          description: "Block binary patches (default: true)",
+        },
+        disableSecretRules: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional core secret rule IDs to skip during PATCH003 auditing",
+        },
+        failOn: {
+          type: "string",
+          enum: ["low", "medium", "high", "critical"],
+          description: "Minimum severity triggering a 'block' action (default: high)",
+        },
+      },
+      required: ["diff"],
+    },
+  },
 ];
 
 export class AgentGuardMcpServer {
@@ -1132,6 +1193,10 @@ export class AgentGuardMcpServer {
 
     if (name === "inspect_shell_command") {
       return this.handleInspectShellCommand(args);
+    }
+
+    if (name === "audit_code_patch") {
+      return this.handleAuditCodePatch(args);
     }
 
     if (typeof args.text !== "string") {
@@ -2009,6 +2074,109 @@ export class AgentGuardMcpServer {
         },
       ],
     };
+  }
+
+  private handleAuditCodePatch(
+    args: any,
+  ): { content: Array<{ type: "text"; text: string }> } {
+    if (typeof args.diff !== "string") {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'diff' (string) is required for audit_code_patch",
+      };
+    }
+
+    if (args.workspaceRoot !== undefined && typeof args.workspaceRoot !== "string") {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'workspaceRoot' must be a string",
+      };
+    }
+
+    for (const boolKey of ["allowCiChanges", "blockBinaryPatches"] as const) {
+      if (args[boolKey] !== undefined && typeof args[boolKey] !== "boolean") {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: `Tool argument '${boolKey}' must be a boolean`,
+        };
+      }
+    }
+
+    for (const arrKey of [
+      "allowedPathPrefixes",
+      "deniedPathPatterns",
+      "disableSecretRules",
+    ] as const) {
+      if (
+        args[arrKey] !== undefined &&
+        (!Array.isArray(args[arrKey]) || !args[arrKey].every((v: unknown) => typeof v === "string"))
+      ) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: `Tool argument '${arrKey}' must be an array of strings`,
+        };
+      }
+    }
+
+    for (const numKey of ["maxFilesChanged", "maxAddedLines", "maxDeletedLines"] as const) {
+      if (
+        args[numKey] !== undefined &&
+        (typeof args[numKey] !== "number" || !Number.isInteger(args[numKey]) || args[numKey] < 0)
+      ) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: `Tool argument '${numKey}' must be a non-negative integer`,
+        };
+      }
+    }
+
+    if (args.failOn !== undefined) {
+      const validSeverities = ["low", "medium", "high", "critical"];
+      if (typeof args.failOn !== "string" || !validSeverities.includes(args.failOn)) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: "Tool argument 'failOn' must be 'low', 'medium', 'high', or 'critical'",
+        };
+      }
+    }
+
+    const patchOptions: CodePatchGuardOptions = {
+      ...(args.workspaceRoot !== undefined ? { workspaceRoot: args.workspaceRoot } : {}),
+      ...(args.allowCiChanges !== undefined ? { allowCiChanges: args.allowCiChanges } : {}),
+      ...(args.allowedPathPrefixes !== undefined
+        ? { allowedPathPrefixes: args.allowedPathPrefixes }
+        : {}),
+      ...(args.deniedPathPatterns !== undefined
+        ? { deniedPathPatterns: args.deniedPathPatterns }
+        : {}),
+      ...(args.maxFilesChanged !== undefined ? { maxFilesChanged: args.maxFilesChanged } : {}),
+      ...(args.maxAddedLines !== undefined ? { maxAddedLines: args.maxAddedLines } : {}),
+      ...(args.maxDeletedLines !== undefined ? { maxDeletedLines: args.maxDeletedLines } : {}),
+      ...(args.blockBinaryPatches !== undefined
+        ? { blockBinaryPatches: args.blockBinaryPatches }
+        : {}),
+      ...(args.disableSecretRules !== undefined
+        ? { disableSecretRules: args.disableSecretRules }
+        : {}),
+      ...(args.failOn !== undefined ? { failOn: args.failOn as Severity } : {}),
+    };
+
+    try {
+      const verdict = auditPatch(args.diff, patchOptions);
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(verdict),
+          },
+        ],
+      };
+    } catch (err: any) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: err?.message || "Invalid parameters for audit_code_patch",
+      };
+    }
   }
 
   /**
