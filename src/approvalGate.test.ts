@@ -130,4 +130,96 @@ describe("ApprovalGate (HITL001-HITL003)", () => {
       ),
     ).toThrowError(ApprovalError);
   });
+
+  it("persists and rehydrates consumed nonces across ApprovalGate instances", () => {
+    const now = 1_760_000_000_000;
+    const gateA = new ApprovalGate({
+      requireApprovalFor: ["delete_*"],
+      secretKey: SECRET,
+      nowMs: now,
+    });
+
+    const grant = gateA.sign({
+      action: "delete_bucket",
+      arguments: { bucket: "logs-prod" },
+      approver: "sec@acme.dev",
+      issuedAtMs: now,
+      ttlMs: 60_000,
+    });
+
+    const first = gateA.enforce({
+      action: "delete_bucket",
+      arguments: { bucket: "logs-prod" },
+      approvalToken: grant.token,
+    });
+    expect(first.expiresAtMs).toBe(now + 60_000);
+    expect(gateA.getConsumedNonceCount()).toBe(1);
+
+    const exported = gateA.exportConsumedNonces(now + 5_000);
+    expect(exported).toHaveLength(1);
+
+    const gateB = new ApprovalGate({
+      requireApprovalFor: ["delete_*"],
+      secretKey: SECRET,
+      nowMs: now + 10_000,
+    });
+    const importedCount = gateB.importConsumedNonces(
+      [
+        ...exported,
+        { nonce: "expired-nonce", expiresAtMs: now + 1_000 },
+        { nonce: "  ", expiresAtMs: now + 50_000 },
+      ],
+      now + 10_000,
+    );
+    expect(importedCount).toBe(1);
+    expect(gateB.getConsumedNonceCount()).toBe(1);
+
+    const replayOnB = gateB.evaluate({
+      action: "delete_bucket",
+      arguments: { bucket: "logs-prod" },
+      approvalToken: grant.token,
+    });
+    expect(replayOnB.blocked).toBe(true);
+    expect(replayOnB.violations[0]?.code).toBe("HITL003");
+  });
+
+  it("retains consumed nonces throughout the clockSkewMs grace window before pruning", () => {
+    const now = 1_760_000_000_000;
+    const gate = new ApprovalGate({
+      requireApprovalFor: ["rotate_keys"],
+      secretKey: SECRET,
+      clockSkewMs: 30_000,
+    });
+
+    const grant = gate.sign({
+      action: "rotate_keys",
+      arguments: { env: "prod" },
+      approver: "ops@acme.dev",
+      issuedAtMs: now,
+      ttlMs: 10_000,
+    });
+
+    const first = gate.enforce({
+      action: "rotate_keys",
+      arguments: { env: "prod" },
+      approvalToken: grant.token,
+      nowMs: now + 5_000,
+    });
+    expect(first.ok).toBe(true);
+
+    // At now + 20_000: token is past expiresAtMs (now + 10_000) but still within clockSkewMs (30_000).
+    // Nonce must NOT be pruned yet, so replay is blocked with HITL003 instead of re-allowing!
+    const replayDuringSkew = gate.evaluate({
+      action: "rotate_keys",
+      arguments: { env: "prod" },
+      approvalToken: grant.token,
+      nowMs: now + 20_000,
+    });
+    expect(replayDuringSkew.blocked).toBe(true);
+    expect(replayDuringSkew.violations[0]?.code).toBe("HITL003");
+
+    // Once past expiresAtMs + clockSkewMs (now + 45_000), expired nonces are pruned cleanly.
+    expect(gate.exportConsumedNonces(now + 45_000)).toEqual([]);
+    expect(gate.getConsumedNonceCount()).toBe(0);
+  });
 });
