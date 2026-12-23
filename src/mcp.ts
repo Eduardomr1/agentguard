@@ -27,6 +27,12 @@ import { evaluateShellBatch, evaluateShellCommand } from "./shellGuard.js";
 import type { ShellSandboxOptions, ShellSandboxProfile } from "./shellGuard.js";
 import { auditPatch } from "./patchGuard.js";
 import type { CodePatchGuardOptions } from "./patchGuard.js";
+import {
+  parseLedgerJsonl,
+  summarizeAuditLedger,
+  verifyAuditLedger,
+} from "./auditLedger.js";
+import type { LedgerVerificationOptions } from "./auditLedger.js";
 import type { Finding, Severity } from "./types.js";
 
 export interface JsonRpcRequest {
@@ -854,6 +860,37 @@ export const MCP_TOOLS = [
       required: ["diff"],
     },
   },
+  {
+    name: "verify_audit_ledger",
+    description:
+      "Verify a tamper-evident SHA-256 hash-chained (and optionally HMAC-SHA256 signed) security audit ledger (JSON array or JSONL) for payload tampering (LED001), broken chain/sequence (LED002), invalid/missing HMAC (LED003), and raw secret/PII leakage (LED004)",
+    inputSchema: {
+      type: "object",
+      properties: {
+        entries: {
+          type: "array",
+          items: { type: "object" },
+          description: "Array of audit ledger entry objects (provide either 'entries' or 'jsonl')",
+        },
+        jsonl: {
+          type: "string",
+          description: "Newline-delimited JSON (JSONL) or JSON array string of ledger entries",
+        },
+        secretKey: {
+          type: "string",
+          description: "HMAC-SHA256 secret key for signature verification (LED003)",
+        },
+        requireHmac: {
+          type: "boolean",
+          description: "Require every ledger entry to carry a valid HMAC-SHA256 signature (default: false)",
+        },
+        checkLeaks: {
+          type: "boolean",
+          description: "Scan entry summaries and metadata for raw leaked secrets/PII (LED004, default: true)",
+        },
+      },
+    },
+  },
 ];
 
 export class AgentGuardMcpServer {
@@ -1197,6 +1234,10 @@ export class AgentGuardMcpServer {
 
     if (name === "audit_code_patch") {
       return this.handleAuditCodePatch(args);
+    }
+
+    if (name === "verify_audit_ledger") {
+      return this.handleVerifyAuditLedger(args);
     }
 
     if (typeof args.text !== "string") {
@@ -2177,6 +2218,66 @@ export class AgentGuardMcpServer {
         message: err?.message || "Invalid parameters for audit_code_patch",
       };
     }
+  }
+
+  private handleVerifyAuditLedger(
+    args: any,
+  ): { content: Array<{ type: "text"; text: string }> } {
+    const hasEntries = args.entries !== undefined;
+    const hasJsonl = args.jsonl !== undefined;
+
+    if (!hasEntries && !hasJsonl) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'entries' or 'jsonl' is required for verify_audit_ledger",
+      };
+    }
+    if (hasEntries && hasJsonl) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Provide either 'entries' or 'jsonl' for verify_audit_ledger, not both",
+      };
+    }
+    if (hasEntries && !Array.isArray(args.entries)) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'entries' must be an array",
+      };
+    }
+    if (hasJsonl && typeof args.jsonl !== "string") {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'jsonl' must be a string",
+      };
+    }
+
+    let entries: unknown[];
+    try {
+      entries = hasJsonl ? parseLedgerJsonl(args.jsonl) : args.entries;
+    } catch (err: any) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: err?.message || "Failed to parse ledger JSONL",
+      };
+    }
+
+    const opts: LedgerVerificationOptions = {
+      ...(typeof args.secretKey === "string" ? { secretKey: args.secretKey } : {}),
+      ...(typeof args.requireHmac === "boolean" ? { requireHmac: args.requireHmac } : {}),
+      ...(typeof args.checkLeaks === "boolean" ? { checkLeaks: args.checkLeaks } : {}),
+    };
+
+    const verification = verifyAuditLedger(entries, opts);
+    const summary = summarizeAuditLedger(entries);
+
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({ verification, summary }),
+        },
+      ],
+    };
   }
 
   /**
