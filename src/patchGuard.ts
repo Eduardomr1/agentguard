@@ -1446,7 +1446,7 @@ const TLS_DISABLE_CHECKS: ReadonlyArray<{
 ];
 
 const CORS_WILDCARD_ORIGIN_RE =
-  /(?:\borigin\s*:\s*(?:["']\*["']|true)\b|Access-Control-Allow-Origin["']?\s*[:=,]\s*["']\*["']|\ballow_origins\s*=\s*\[\s*["']\*["']\s*\])/i;
+  /(?:\borigin\s*:\s*(?:["']\*["']|true\b)|Access-Control-Allow-Origin["']?\s*[:=,]\s*["']\*["']|\ballow_origins\s*=\s*\[\s*["']\*["']\s*\])/i;
 const CORS_CREDENTIALS_TRUE_RE =
   /(?:\bcredentials\s*:\s*true\b|Access-Control-Allow-Credentials["']?\s*[:=,]\s*["']?true\b|\ballow_credentials\s*=\s*True\b)/i;
 
