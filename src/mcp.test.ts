@@ -2,6 +2,7 @@ import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vitest";
 import { signDelegationGrant } from "./delegationGuard.js";
 import { signMemoryEntry } from "./memoryGuard.js";
+import { AuditLedger } from "./auditLedger.js";
 import { AgentGuardMcpServer, JSON_RPC_ERRORS, MCP_TOOLS } from "./mcp.js";
 
 describe("AgentGuardMcpServer", () => {
@@ -75,7 +76,7 @@ describe("AgentGuardMcpServer", () => {
       const res = JSON.parse(resStr!);
 
       expect(res.id).toBe(2);
-      expect(res.result.tools).toHaveLength(14);
+      expect(res.result.tools).toHaveLength(15);
 
       const toolNames = res.result.tools.map((t: any) => t.name);
       expect(toolNames).toContain("audit_prompt");
@@ -92,6 +93,7 @@ describe("AgentGuardMcpServer", () => {
       expect(toolNames).toContain("audit_memory");
       expect(toolNames).toContain("inspect_shell_command");
       expect(toolNames).toContain("audit_code_patch");
+      expect(toolNames).toContain("verify_audit_ledger");
 
       const auditPrompt = res.result.tools.find(
         (t: any) => t.name === "audit_prompt",
@@ -471,7 +473,7 @@ describe("AgentGuardMcpServer", () => {
 
       const parsed = JSON.parse(outputText.trim());
       expect(parsed.id).toBe(500);
-      expect(parsed.result.tools).toHaveLength(14);
+      expect(parsed.result.tools).toHaveLength(15);
     });
   });
 
@@ -1695,6 +1697,101 @@ describe("AgentGuardMcpServer", () => {
         ))!,
       );
       expect(badBool.error.code).toBe(JSON_RPC_ERRORS.INVALID_PARAMS);
+    });
+  });
+
+  describe("tools/call - verify_audit_ledger", () => {
+    it("verifies intact HMAC-signed JSONL chains and detects tampered entries", async () => {
+      const server = new AgentGuardMcpServer();
+      const key = "mcp-ledger-secret";
+      const ledger = new AuditLedger({ secretKey: key });
+      ledger.append({
+        kind: "prompt_audit",
+        decision: "allow",
+        summary: "clean prompt",
+        timestampMs: 1000,
+      });
+      ledger.append({
+        kind: "shell_command",
+        decision: "block",
+        ruleCodes: ["SH002"],
+        severity: "critical",
+        summary: "blocked sudo",
+        timestampMs: 2000,
+      });
+
+      const okRes = JSON.parse(
+        (await server.processLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1601,
+            method: "tools/call",
+            params: {
+              name: "verify_audit_ledger",
+              arguments: {
+                jsonl: ledger.toJsonl(),
+                secretKey: key,
+                requireHmac: true,
+              },
+            },
+          }),
+        ))!,
+      );
+      const okData = JSON.parse(okRes.result.content[0].text);
+      expect(okData.verification.ok).toBe(true);
+      expect(okData.summary.totalEntries).toBe(2);
+      expect(okData.summary.blockCount).toBe(1);
+
+      const tampered = ledger.entries().map((e, idx) =>
+        idx === 1 ? { ...e, decision: "allow" } : e,
+      );
+      const badRes = JSON.parse(
+        (await server.processLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1602,
+            method: "tools/call",
+            params: {
+              name: "verify_audit_ledger",
+              arguments: {
+                entries: tampered,
+                secretKey: key,
+                requireHmac: true,
+              },
+            },
+          }),
+        ))!,
+      );
+      const badData = JSON.parse(badRes.result.content[0].text);
+      expect(badData.verification.ok).toBe(false);
+      expect(badData.verification.violations.some((v: any) => v.code === "LED001")).toBe(true);
+    });
+
+    it("rejects malformed or missing arguments for verify_audit_ledger", async () => {
+      const server = new AgentGuardMcpServer();
+      const missing = JSON.parse(
+        (await server.processLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1603,
+            method: "tools/call",
+            params: { name: "verify_audit_ledger", arguments: {} },
+          }),
+        ))!,
+      );
+      expect(missing.error.code).toBe(JSON_RPC_ERRORS.INVALID_PARAMS);
+
+      const badJsonl = JSON.parse(
+        (await server.processLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1604,
+            method: "tools/call",
+            params: { name: "verify_audit_ledger", arguments: { jsonl: "{bad json" } },
+          }),
+        ))!,
+      );
+      expect(badJsonl.error.code).toBe(JSON_RPC_ERRORS.INVALID_PARAMS);
     });
   });
 });
