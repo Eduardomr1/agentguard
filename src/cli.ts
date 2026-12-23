@@ -38,10 +38,12 @@ import {
 } from "./promptDiff.js";
 import { evaluateShellBatch, evaluateShellCommand } from "./shellGuard.js";
 import type { ShellSandboxOptions, ShellSandboxProfile } from "./shellGuard.js";
+import { auditPatch } from "./patchGuard.js";
+import type { CodePatchGuardOptions } from "./patchGuard.js";
 import type { Category, PolicyConfig, Severity, Target } from "./types.js";
 import { AgentGuardWatcher } from "./watch.js";
 
-const USAGE = `agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation|inspect-tool|inspect-shell|memory|diff] [options]
+const USAGE = `agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation|inspect-tool|inspect-shell|inspect-patch|memory|diff] [options]
 
 Commands:
   agentguard [file|-]            audit a single file or stdin
@@ -54,6 +56,7 @@ Commands:
   agentguard delegation [file]   verify multi-agent delegation scopes, hops, handoff & token (JSON)
   agentguard inspect-tool [file] inspect a tool call JSON payload for injection, tier, path & fan-out policy
   agentguard inspect-shell [file] parse & sandbox-inspect a shell command or JSON payload (SH001-SH005)
+  agentguard inspect-patch [file] audit a unified diff / AI code patch for security & hygiene (PATCH001-PATCH006)
   agentguard memory [file]       audit persistent agent memory entries (JSON) for poisoning, leaks & integrity
   agentguard diff <base> <new>   compare baseline vs target prompt/output for newly introduced regressions
 
@@ -61,7 +64,7 @@ Options:
   --target prompt|output         what is being audited (default: prompt)
   --schema <file.json>           validate text as JSON against this schema
   --config <file.json>           config with disable/failOn/policy/custom rules
-  --fail-on <severity>           low|medium|high|critical (default: low; high for supply-chain/delegation/inspect-tool/memory)
+  --fail-on <severity>           low|medium|high|critical (default: low; high for supply-chain/delegation/inspect-tool/inspect-shell/inspect-patch/memory)
   --min-severity <severity>      retain only findings at or above severity
   --category <cat,...>           restrict audit to categories (injection,secret,pii,schema,supply-chain)
   --allow-pattern <regex>        allowlist regex pattern (repeatable)
@@ -100,7 +103,7 @@ Options:
   --max-namespace-entries <n>    maximum entries per memory namespace (memory, default: 500)
   --cmd <command>                inline shell command string to inspect (inspect-shell)
   --profile <profile>            shell sandbox profile (read_only|workspace_rw|strict|unrestricted)
-  --workspace <dir>              workspace root path for shell containment (inspect-shell)
+  --workspace <dir>              workspace root path for containment (inspect-shell/inspect-patch)
   --allow-cmd <name,...>         allowlisted shell commands (inspect-shell, repeatable)
   --deny-cmd <name,...>          denied shell commands (inspect-shell, repeatable)
   --allow-network                allow network commands like curl/wget/ssh (inspect-shell)
@@ -108,6 +111,13 @@ Options:
   --allow-subshells              allow $(...) and backtick substitutions (inspect-shell)
   --max-stages <n>               maximum pipeline stages permitted (inspect-shell, default: 6)
   --max-cmd-len <n>              maximum command string length (inspect-shell, default: 4096)
+  --max-files <n>                maximum files modified in a patch (inspect-patch, default: 25)
+  --max-added <n>                maximum added lines in a patch (inspect-patch, default: 1000)
+  --max-deleted <n>              maximum deleted lines in a patch (inspect-patch, default: 1000)
+  --allow-path <prefix,...>      allowlisted path prefixes for patch audit (inspect-patch, repeatable)
+  --deny-path <pattern,...>      denied path globs/substrings for patch audit (inspect-patch, repeatable)
+  --allow-ci-changes             allow CI/CD workflow file edits in patch audit (inspect-patch)
+  --allow-binary                 allow binary file patches in patch audit (inspect-patch)
   --mcp                          launch Model Context Protocol (MCP) server over stdio
 
 Exit codes: 0 clean, 1 findings/gate failure, 2 usage error`;
@@ -193,6 +203,13 @@ export async function runCli(
         "allow-subshells": { type: "boolean", default: false },
         "max-stages": { type: "string" },
         "max-cmd-len": { type: "string" },
+        "max-files": { type: "string" },
+        "max-added": { type: "string" },
+        "max-deleted": { type: "string" },
+        "allow-path": { type: "string", multiple: true },
+        "deny-path": { type: "string", multiple: true },
+        "allow-ci-changes": { type: "boolean", default: false },
+        "allow-binary": { type: "boolean", default: false },
         mcp: { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
@@ -727,6 +744,97 @@ export async function runCli(
       logOut(`Summary: ${verdict.summary}`);
       for (const v of verdict.violations) {
         logOut(`- [${v.severity.toUpperCase()}] ${v.code} ${v.message}`);
+      }
+    }
+
+    return verdict.ok ? 0 : 1;
+  }
+
+  // AI code-generation & unified-diff patch security inspection
+  if (positionals[0] === "inspect-patch") {
+    const parseNonNegPatchInt = (
+      raw: string | undefined,
+      flagName: string,
+    ): number | undefined | null => {
+      if (raw === undefined) return undefined;
+      const n = Number(raw);
+      if (!Number.isInteger(n) || n < 0) {
+        logErr(`Invalid ${flagName}: expected a non-negative integer.`);
+        return null;
+      }
+      return n;
+    };
+
+    const maxFilesChanged = parseNonNegPatchInt(values["max-files"], "--max-files");
+    if (maxFilesChanged === null) return 2;
+    const maxAddedLines = parseNonNegPatchInt(values["max-added"], "--max-added");
+    if (maxAddedLines === null) return 2;
+    const maxDeletedLines = parseNonNegPatchInt(values["max-deleted"], "--max-deleted");
+    if (maxDeletedLines === null) return 2;
+
+    const splitPathFlags = (entries: readonly string[] | undefined): string[] | undefined => {
+      if (!entries || entries.length === 0) return undefined;
+      const items = entries
+        .flatMap((entry) => entry.split(","))
+        .map((s) => s.trim())
+        .filter(Boolean);
+      return items.length > 0 ? items : undefined;
+    };
+
+    const allowedPathPrefixes = splitPathFlags(values["allow-path"]);
+    const deniedPathPatterns = splitPathFlags(values["deny-path"]);
+    const patchFailOn = (values["fail-on"] ?? cfg.failOn ?? "high") as Severity;
+
+    const src = positionals[1] ?? "-";
+    let rawDiff = "";
+    try {
+      rawDiff = readSrc(src);
+    } catch (e) {
+      logErr(`Error reading patch input: ${(e as Error).message}`);
+      return 2;
+    }
+
+    if (!rawDiff.trim()) {
+      logErr("Patch diff input is empty. Provide a unified diff file path or stdin '-'.");
+      return 2;
+    }
+
+    const patchOpts: CodePatchGuardOptions = {
+      ...(values.workspace !== undefined ? { workspaceRoot: values.workspace } : {}),
+      ...(values["allow-ci-changes"] ? { allowCiChanges: true } : {}),
+      ...(allowedPathPrefixes !== undefined ? { allowedPathPrefixes } : {}),
+      ...(deniedPathPatterns !== undefined ? { deniedPathPatterns } : {}),
+      ...(maxFilesChanged !== undefined ? { maxFilesChanged } : {}),
+      ...(maxAddedLines !== undefined ? { maxAddedLines } : {}),
+      ...(maxDeletedLines !== undefined ? { maxDeletedLines } : {}),
+      ...(values["allow-binary"] ? { blockBinaryPatches: false } : {}),
+      ...(disable.length > 0 ? { disableSecretRules: disable } : {}),
+      failOn: patchFailOn,
+    };
+
+    let verdict;
+    try {
+      verdict = auditPatch(rawDiff, patchOpts);
+    } catch (e) {
+      logErr(`Invalid patch audit parameters: ${(e as Error).message}`);
+      return 2;
+    }
+
+    if (values.json) {
+      logOut(JSON.stringify(verdict, null, 2));
+    } else {
+      logOut("=== AgentGuard Code Patch Inspection ===");
+      logOut(
+        `Action: ${verdict.action.toUpperCase()} | Files: ${verdict.filesChanged} | +${verdict.addedLines}/-${verdict.removedLines} lines | Binary: ${verdict.binaryFiles}`,
+      );
+      logOut(`Summary: ${verdict.summary}`);
+      for (const v of verdict.violations) {
+        const loc = v.file
+          ? v.lineNumber !== undefined
+            ? ` (${v.file}:${v.lineNumber})`
+            : ` (${v.file})`
+          : "";
+        logOut(`- [${v.severity.toUpperCase()}] ${v.code}${loc} ${v.message}`);
       }
     }
 
