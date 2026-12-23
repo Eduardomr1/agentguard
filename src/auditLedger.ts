@@ -563,8 +563,192 @@ export class AuditLedger {
     });
   }
 
+  public query(filter: LedgerQueryFilter = {}): AuditLedgerEntry[] {
+    return queryLedgerEntries(this.items, filter);
+  }
+
+  public summarize(): LedgerSummary {
+    return summarizeAuditLedger(this.items);
+  }
+
+  public toJsonl(): string {
+    return serializeLedgerJsonl(this.items);
+  }
+
+  public static fromJsonl(
+    jsonl: string,
+    options: AuditLedgerOptions = {},
+  ): AuditLedger {
+    const ledger = new AuditLedger(options);
+    const parsed = parseLedgerJsonl(jsonl);
+    ledger.hydrateEntries(parsed as AuditLedgerEntry[]);
+    return ledger;
+  }
+
   /** @internal Hydrates a ledger from already-parsed entries without recomputing hashes. */
   protected hydrateEntries(entries: readonly AuditLedgerEntry[]): void {
     this.items.push(...entries);
   }
+}
+
+export interface LedgerQueryFilter {
+  readonly kind?: LedgerEventKind;
+  readonly decision?: LedgerDecision;
+  readonly actor?: string;
+  readonly ruleCode?: string;
+  readonly sinceMs?: number;
+  readonly untilMs?: number;
+}
+
+export interface LedgerSummary {
+  readonly totalEntries: number;
+  readonly allowCount: number;
+  readonly warnCount: number;
+  readonly blockCount: number;
+  readonly byKind: Readonly<Record<string, number>>;
+  readonly byRuleCode: Readonly<Record<string, number>>;
+  readonly firstTimestampMs: number | null;
+  readonly lastTimestampMs: number | null;
+  readonly headHash: string;
+}
+
+/**
+ * Filter ledger entries by event kind, decision, actor, rule code, or timestamp range.
+ */
+export function queryLedgerEntries(
+  entries: readonly AuditLedgerEntry[],
+  filter: LedgerQueryFilter = {},
+): AuditLedgerEntry[] {
+  return entries.filter((entry) => {
+    if (filter.kind !== undefined && entry.kind !== filter.kind) return false;
+    if (filter.decision !== undefined && entry.decision !== filter.decision) return false;
+    if (filter.actor !== undefined && entry.actor !== filter.actor) return false;
+    if (filter.ruleCode !== undefined && !entry.ruleCodes.includes(filter.ruleCode)) return false;
+    if (filter.sinceMs !== undefined && entry.timestampMs < filter.sinceMs) return false;
+    if (filter.untilMs !== undefined && entry.timestampMs > filter.untilMs) return false;
+    return true;
+  });
+}
+
+/**
+ * Compute aggregate compliance statistics across ledger entries.
+ */
+export function summarizeAuditLedger(entries: readonly unknown[]): LedgerSummary {
+  let allowCount = 0;
+  let warnCount = 0;
+  let blockCount = 0;
+  const byKind: Record<string, number> = {};
+  const byRuleCode: Record<string, number> = {};
+  let firstTimestampMs: number | null = null;
+  let lastTimestampMs: number | null = null;
+  let headHash = LEDGER_GENESIS_HASH;
+
+  for (const raw of entries) {
+    if (!isValidLedgerEntryShape(raw)) continue;
+    if (raw.decision === "allow") allowCount++;
+    else if (raw.decision === "warn") warnCount++;
+    else blockCount++;
+
+    byKind[raw.kind] = (byKind[raw.kind] ?? 0) + 1;
+    for (const code of raw.ruleCodes) {
+      byRuleCode[code] = (byRuleCode[code] ?? 0) + 1;
+    }
+
+    if (firstTimestampMs === null || raw.timestampMs < firstTimestampMs) {
+      firstTimestampMs = raw.timestampMs;
+    }
+    if (lastTimestampMs === null || raw.timestampMs > lastTimestampMs) {
+      lastTimestampMs = raw.timestampMs;
+    }
+    headHash = raw.entryHash;
+  }
+
+  return {
+    totalEntries: entries.length,
+    allowCount,
+    warnCount,
+    blockCount,
+    byKind,
+    byRuleCode,
+    firstTimestampMs,
+    lastTimestampMs,
+    headHash,
+  };
+}
+
+/**
+ * Serialize ledger entries into newline-delimited JSON (JSONL).
+ */
+export function serializeLedgerJsonl(entries: readonly AuditLedgerEntry[]): string {
+  return entries.map((e) => JSON.stringify(e)).join("\n");
+}
+
+/**
+ * Parse newline-delimited JSON (JSONL) or a JSON array into raw ledger entry objects.
+ */
+export function parseLedgerJsonl(content: string): unknown[] {
+  const trimmed = content.trim();
+  if (!trimmed) return [];
+
+  if (trimmed.startsWith("[")) {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (!Array.isArray(parsed)) {
+      throw new Error("Expected JSON array of ledger entries");
+    }
+    return parsed;
+  }
+
+  const lines = trimmed.split(/\r?\n/).filter((line) => line.trim().length > 0);
+  return lines.map((line, idx) => {
+    try {
+      return JSON.parse(line) as unknown;
+    } catch (err) {
+      throw new Error(
+        `Invalid JSONL at line ${idx + 1}: ${(err as Error).message}`,
+      );
+    }
+  });
+}
+
+/**
+ * Render an executive Markdown compliance report for an audit ledger verification.
+ */
+export function formatLedgerSummaryMarkdown(
+  summary: LedgerSummary,
+  verification: LedgerVerificationResult,
+): string {
+  const statusBadge = verification.ok ? "VERIFIED (INTACT)" : "TAMPERED / INVALID";
+  const lines: string[] = [
+    "# AgentGuard Cryptographic Audit Ledger Report",
+    "",
+    `- **Chain Status:** ${statusBadge}`,
+    `- **Entries Verified:** ${verification.verifiedEntries} / ${verification.totalEntries}`,
+    `- **Chain Head Hash:** \`${verification.headHash}\``,
+    `- **Decisions:** Allow: ${summary.allowCount} | Warn: ${summary.warnCount} | Block: ${summary.blockCount}`,
+  ];
+
+  if (summary.firstTimestampMs !== null && summary.lastTimestampMs !== null) {
+    lines.push(
+      `- **Time Range:** ${new Date(summary.firstTimestampMs).toISOString()} → ${new Date(summary.lastTimestampMs).toISOString()}`,
+    );
+  }
+
+  const ruleEntries = Object.entries(summary.byRuleCode).sort((a, b) => b[1] - a[1]);
+  if (ruleEntries.length > 0) {
+    lines.push("", "## Triggered Rule Codes", "", "| Rule | Count |", "|---|---|");
+    for (const [code, count] of ruleEntries) {
+      lines.push(`| \`${code}\` | ${count} |`);
+    }
+  }
+
+  if (verification.violations.length > 0) {
+    lines.push("", "## Integrity Violations", "");
+    for (const v of verification.violations) {
+      lines.push(
+        `- **[${v.severity.toUpperCase()}] \`${v.code}\`** (index ${v.index}, seq ${v.seq ?? "n/a"}): ${v.message}`,
+      );
+    }
+  }
+
+  return lines.join("\n") + "\n";
 }
