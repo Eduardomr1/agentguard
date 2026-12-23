@@ -40,10 +40,16 @@ import { evaluateShellBatch, evaluateShellCommand } from "./shellGuard.js";
 import type { ShellSandboxOptions, ShellSandboxProfile } from "./shellGuard.js";
 import { auditPatch } from "./patchGuard.js";
 import type { CodePatchGuardOptions } from "./patchGuard.js";
+import {
+  formatLedgerSummaryMarkdown,
+  parseLedgerJsonl,
+  summarizeAuditLedger,
+  verifyAuditLedger,
+} from "./auditLedger.js";
 import type { Category, PolicyConfig, Severity, Target } from "./types.js";
 import { AgentGuardWatcher } from "./watch.js";
 
-const USAGE = `agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation|inspect-tool|inspect-shell|inspect-patch|memory|diff] [options]
+const USAGE = `agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation|inspect-tool|inspect-shell|inspect-patch|memory|ledger|diff] [options]
 
 Commands:
   agentguard [file|-]            audit a single file or stdin
@@ -58,6 +64,7 @@ Commands:
   agentguard inspect-shell [file] parse & sandbox-inspect a shell command or JSON payload (SH001-SH005)
   agentguard inspect-patch [file] audit a unified diff / AI code patch for security & hygiene (PATCH001-PATCH006)
   agentguard memory [file]       audit persistent agent memory entries (JSON) for poisoning, leaks & integrity
+  agentguard ledger [file|-]     verify SHA-256/HMAC audit ledger chain (JSON/JSONL, LED001-LED004)
   agentguard diff <base> <new>   compare baseline vs target prompt/output for newly introduced regressions
 
 Options:
@@ -118,6 +125,7 @@ Options:
   --deny-path <pattern,...>      denied path globs/substrings for patch audit (inspect-patch, repeatable)
   --allow-ci-changes             allow CI/CD workflow file edits in patch audit (inspect-patch)
   --allow-binary                 allow binary file patches in patch audit (inspect-patch)
+  --require-hmac                 require valid HMAC-SHA256 signatures on all ledger entries (ledger)
   --mcp                          launch Model Context Protocol (MCP) server over stdio
 
 Exit codes: 0 clean, 1 findings/gate failure, 2 usage error`;
@@ -210,6 +218,7 @@ export async function runCli(
         "deny-path": { type: "string", multiple: true },
         "allow-ci-changes": { type: "boolean", default: false },
         "allow-binary": { type: "boolean", default: false },
+        "require-hmac": { type: "boolean", default: false },
         mcp: { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
@@ -994,6 +1003,62 @@ export async function runCli(
     return verdict.ok ? 0 : 1;
   }
 
+  // Tamper-evident cryptographic audit ledger verification command
+  if (positionals[0] === "ledger") {
+    const src = positionals[1] ?? "-";
+    let content = "";
+    try {
+      content = readSrc(src);
+    } catch (e) {
+      logErr(`Error reading ledger input: ${(e as Error).message}`);
+      return 2;
+    }
+
+    if (!content.trim()) {
+      logErr("Ledger input is empty. Provide a JSON/JSONL ledger file or stdin '-'.");
+      return 2;
+    }
+
+    let entries: unknown[];
+    try {
+      entries = parseLedgerJsonl(content);
+    } catch (e) {
+      logErr(`Invalid ledger JSON/JSONL: ${(e as Error).message}`);
+      return 2;
+    }
+
+    const verification = verifyAuditLedger(entries, {
+      ...(values["secret-key"] !== undefined ? { secretKey: values["secret-key"] } : {}),
+      ...(values["require-hmac"] ? { requireHmac: true } : {}),
+    });
+    const summary = summarizeAuditLedger(entries);
+
+    if (values.markdown) {
+      const md = formatLedgerSummaryMarkdown(summary, verification);
+      if (values.markdown === "-" || values.markdown === "stdout") {
+        io.stdout(md);
+      } else {
+        writeFileSync(values.markdown, md, "utf8");
+      }
+    } else if (values.json) {
+      logOut(JSON.stringify({ verification, summary }, null, 2));
+    } else {
+      logOut("=== AgentGuard Audit Ledger Verification ===");
+      logOut(
+        `Status: ${verification.ok ? "VERIFIED" : "TAMPERED"} | Entries: ${verification.verifiedEntries}/${verification.totalEntries} | Head: ${verification.headHash.slice(0, 12)}`,
+      );
+      logOut(
+        `Decisions: Allow ${summary.allowCount} | Warn ${summary.warnCount} | Block ${summary.blockCount}`,
+      );
+      logOut(`Summary: ${verification.summary}`);
+      for (const v of verification.violations) {
+        logOut(`- [${v.severity.toUpperCase()}] ${v.code} (idx=${v.index}) ${v.message}`);
+      }
+    }
+
+    return verification.ok ? 0 : 1;
+  }
+
   // Security regression diff command comparing baseline vs target files
   if (positionals[0] === "diff") {
     const baseSrc = positionals[1];
@@ -1481,6 +1546,62 @@ export async function runCli(
       }
     }
     return verdict.ok ? 0 : 1;
+  }
+
+  // Tamper-evident cryptographic audit ledger verification command
+  if (positionals[0] === "ledger") {
+    const src = positionals[1] ?? "-";
+    let content = "";
+    try {
+      content = readSrc(src);
+    } catch (e) {
+      logErr(`Error reading ledger input: ${(e as Error).message}`);
+      return 2;
+    }
+
+    if (!content.trim()) {
+      logErr("Ledger input is empty. Provide a JSON/JSONL ledger file or stdin '-'.");
+      return 2;
+    }
+
+    let entries: unknown[];
+    try {
+      entries = parseLedgerJsonl(content);
+    } catch (e) {
+      logErr(`Invalid ledger JSON/JSONL: ${(e as Error).message}`);
+      return 2;
+    }
+
+    const verification = verifyAuditLedger(entries, {
+      ...(values["secret-key"] !== undefined ? { secretKey: values["secret-key"] } : {}),
+      ...(values["require-hmac"] ? { requireHmac: true } : {}),
+    });
+    const summary = summarizeAuditLedger(entries);
+
+    if (values.markdown) {
+      const md = formatLedgerSummaryMarkdown(summary, verification);
+      if (values.markdown === "-" || values.markdown === "stdout") {
+        io.stdout(md);
+      } else {
+        writeFileSync(values.markdown, md, "utf8");
+      }
+    } else if (values.json) {
+      logOut(JSON.stringify({ verification, summary }, null, 2));
+    } else {
+      logOut("=== AgentGuard Audit Ledger Verification ===");
+      logOut(
+        `Status: ${verification.ok ? "VERIFIED" : "TAMPERED"} | Entries: ${verification.verifiedEntries}/${verification.totalEntries} | Head: ${verification.headHash.slice(0, 12)}`,
+      );
+      logOut(
+        `Decisions: Allow ${summary.allowCount} | Warn ${summary.warnCount} | Block ${summary.blockCount}`,
+      );
+      logOut(`Summary: ${verification.summary}`);
+      for (const v of verification.violations) {
+        logOut(`- [${v.severity.toUpperCase()}] ${v.code} (idx=${v.index}) ${v.message}`);
+      }
+    }
+
+    return verification.ok ? 0 : 1;
   }
 
   // Security regression diff command comparing baseline vs target files
