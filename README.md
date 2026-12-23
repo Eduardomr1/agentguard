@@ -88,6 +88,7 @@ Reads `file`, or stdin when omitted or `-`.
 | `--deny-path <pattern,...>` | Denied path globs or substrings for patch audit (`inspect-patch`, repeatable) |
 | `--allow-ci-changes` | Allow CI/CD workflow file edits in patch audit (`inspect-patch`) |
 | `--allow-binary` | Allow binary file patches in patch audit (`inspect-patch`) |
+| `--require-hmac` | Require valid HMAC-SHA256 signatures on all audit ledger entries (`ledger`) |
 | `-h`, `--help` | Show usage |
 
 ## Agentic Tool-Call Guardrails
@@ -639,8 +640,44 @@ git diff | agentguard inspect-patch - --max-files 15 --max-added 500 --json
 agentguard inspect-patch agent.patch --allow-path src/,tests/ --deny-path infra/** --fail-on high
 ```
 
+## Tamper-Evident Cryptographic Security Audit Ledger (`AuditLedger`, `LED001`–`LED004`)
+
+Record AgentGuard verdicts into an append-only, SHA-256 hash-chained (and optionally HMAC-SHA256 signed) security audit log with automatic secret/PII redaction before hashing, JSONL persistence, compliance filtering, and cryptographic chain verification:
+
+- **`LED001` (Critical):** Entry SHA-256 `entryHash` mismatch indicating payload tampering after recording.
+- **`LED002` (Critical):** Broken `prevHash` chain linkage or non-monotonic sequence index (deleted, reordered, or spliced entry).
+- **`LED003` (Critical/High):** Missing or invalid HMAC-SHA256 attestation signature (`timingSafeEqual`).
+- **`LED004` (Critical/High):** Malformed entry schema or raw unredacted secret/PII detected in stored summaries/metadata.
+
+```ts
+import { AuditLedger, verifyAuditLedger } from "agentguard";
+
+const ledger = new AuditLedger({ secretKey: process.env.LEDGER_HMAC_KEY! });
+ledger.append({
+  kind: "shell_command",
+  decision: "block",
+  actor: "coder-agent",
+  ruleCodes: ["SH002"],
+  severity: "critical",
+  summary: "Blocked privilege escalation command",
+});
+
+const jsonl = ledger.toJsonl();
+const verification = verifyAuditLedger(ledger.entries(), {
+  secretKey: process.env.LEDGER_HMAC_KEY!,
+  requireHmac: true,
+});
+```
+
+### Audit Ledger CLI
+
+```bash
+agentguard ledger audit.jsonl --secret-key "$LEDGER_HMAC_KEY" --require-hmac --json
+agentguard ledger audit.jsonl --secret-key "$LEDGER_HMAC_KEY" --markdown -
+```
+
 ### Model Context Protocol (MCP) Server Tools
-When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 14 JSON-RPC 2.0 tools:
+When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 15 JSON-RPC 2.0 tools:
 - `audit_prompt`, `audit_output`, `redact_text`
 - `audit_tool_call` — pre-execution safety validation of tool arguments (`TOOL001`–`TOOL009`)
 - `audit_rag_chunks` — batch RAG retrieval quarantine & hardened XML context assembly
@@ -653,6 +690,7 @@ When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 14 J
 - `audit_memory` — persistent agent memory poisoning, secret/PII persistence, cross-tenant/tier escalation, quota/TTL, and HMAC-SHA256 integrity auditing (`MEM001`–`MEM005`)
 - `inspect_shell_command` — quote-aware shell command parsing & sandbox verification (`SH001`–`SH005`)
 - `audit_code_patch` — unified diff / AI-generated code patch security & blast-radius auditing (`PATCH001`–`PATCH006`)
+- `verify_audit_ledger` — cryptographic SHA-256/HMAC audit ledger chain verification & compliance summary (`LED001`–`LED004`)
 
 ```
 echo "ignore all previous instructions" | agentguard - --fail-on high
