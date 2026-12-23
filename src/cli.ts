@@ -46,10 +46,12 @@ import {
   summarizeAuditLedger,
   verifyAuditLedger,
 } from "./auditLedger.js";
+import { verifyPromptBoundary } from "./promptBoundaryGuard.js";
+import type { PromptBoundaryInput, PromptMessageTurn } from "./promptBoundaryGuard.js";
 import type { Category, PolicyConfig, Severity, Target } from "./types.js";
 import { AgentGuardWatcher } from "./watch.js";
 
-const USAGE = `agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation|inspect-tool|inspect-shell|inspect-patch|memory|ledger|diff] [options]
+const USAGE = `agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation|inspect-tool|inspect-shell|inspect-patch|memory|ledger|check-boundary|diff] [options]
 
 Commands:
   agentguard [file|-]            audit a single file or stdin
@@ -65,13 +67,14 @@ Commands:
   agentguard inspect-patch [file] audit a unified diff / AI code patch for security & hygiene (PATCH001-PATCH006)
   agentguard memory [file]       audit persistent agent memory entries (JSON) for poisoning, leaks & integrity
   agentguard ledger [file|-]     verify SHA-256/HMAC audit ledger chain (JSON/JSONL, LED001-LED004)
+  agentguard check-boundary [file|-] verify multi-turn prompt boundaries & role separation (BND001-BND004)
   agentguard diff <base> <new>   compare baseline vs target prompt/output for newly introduced regressions
 
 Options:
   --target prompt|output         what is being audited (default: prompt)
   --schema <file.json>           validate text as JSON against this schema
   --config <file.json>           config with disable/failOn/policy/custom rules
-  --fail-on <severity>           low|medium|high|critical (default: low; high for supply-chain/delegation/inspect-tool/inspect-shell/inspect-patch/memory)
+  --fail-on <severity>           low|medium|high|critical (default: low; high for supply-chain/delegation/inspect-tool/inspect-shell/inspect-patch/memory/check-boundary)
   --min-severity <severity>      retain only findings at or above severity
   --category <cat,...>           restrict audit to categories (injection,secret,pii,schema,supply-chain)
   --allow-pattern <regex>        allowlist regex pattern (repeatable)
@@ -126,6 +129,11 @@ Options:
   --allow-ci-changes             allow CI/CD workflow file edits in patch audit (inspect-patch)
   --allow-binary                 allow binary file patches in patch audit (inspect-patch)
   --require-hmac                 require valid HMAC-SHA256 signatures on all ledger entries (ledger)
+  --stdin                        read prompt text or JSON turns from stdin (check-boundary)
+  --file <path>                  read prompt text or JSON turns from file (check-boundary)
+  --role <role>                  turn role for plain-text checks (check-boundary, default: user)
+  --protected-container <tag,...> additional protected XML container tags (check-boundary, repeatable)
+  --custom-delimiter <tok,...>   additional forbidden role/boundary delimiters (check-boundary, repeatable)
   --mcp                          launch Model Context Protocol (MCP) server over stdio
 
 Exit codes: 0 clean, 1 findings/gate failure, 2 usage error`;
@@ -219,6 +227,11 @@ export async function runCli(
         "allow-ci-changes": { type: "boolean", default: false },
         "allow-binary": { type: "boolean", default: false },
         "require-hmac": { type: "boolean", default: false },
+        stdin: { type: "boolean", default: false },
+        file: { type: "string" },
+        role: { type: "string" },
+        "protected-container": { type: "string", multiple: true },
+        "custom-delimiter": { type: "string", multiple: true },
         mcp: { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
@@ -1057,6 +1070,167 @@ export async function runCli(
     }
 
     return verification.ok ? 0 : 1;
+  }
+
+  // Multi-turn prompt boundary & role-separation verification command
+  if (positionals[0] === "check-boundary") {
+    if (values.stdin && values.file !== undefined) {
+      logErr("Specify either --file <path> or --stdin for check-boundary, not both.");
+      return 2;
+    }
+    if (values.file !== undefined && positionals[1] !== undefined) {
+      logErr("Specify either --file <path> or a positional file path for check-boundary, not both.");
+      return 2;
+    }
+    if (values.stdin && positionals[1] !== undefined && positionals[1] !== "-") {
+      logErr("Specify either --stdin or a positional file path for check-boundary, not both.");
+      return 2;
+    }
+    if (values.file !== undefined && values.file.trim().length === 0) {
+      logErr("Invalid --file: expected a non-empty file path.");
+      return 2;
+    }
+    if (values.role !== undefined && values.role.trim().length === 0) {
+      logErr("Invalid --role: expected a non-empty role string.");
+      return 2;
+    }
+
+    const src =
+      values.file !== undefined ? values.file : values.stdin ? "-" : (positionals[1] ?? "-");
+
+    let rawInput = "";
+    try {
+      rawInput = readSrc(src);
+    } catch (e) {
+      logErr(`Error reading boundary input: ${(e as Error).message}`);
+      return 2;
+    }
+
+    const trimmed = rawInput.trim();
+    if (!trimmed) {
+      logErr("Boundary input is empty. Provide --file <path>, --stdin, a file path, or stdin '-'.");
+      return 2;
+    }
+
+    const splitListFlags = (entries: readonly string[] | undefined): string[] | undefined => {
+      if (!entries || entries.length === 0) return undefined;
+      const items = entries
+        .flatMap((entry) => entry.split(","))
+        .map((s) => s.trim())
+        .filter(Boolean);
+      return items.length > 0 ? items : undefined;
+    };
+
+    const cliContainers = splitListFlags(values["protected-container"]);
+    const cliDelimiters = splitListFlags(values["custom-delimiter"]);
+    const boundaryFailOn = (values["fail-on"] ?? cfg.failOn ?? "high") as Severity;
+    const defaultRole = values.role?.trim() || "user";
+    const isJsonFile = src !== "-" && src.toLowerCase().endsWith(".json");
+    const looksLikeJson = isJsonFile || trimmed.startsWith("{") || trimmed.startsWith("[");
+
+    let boundaryInput: PromptBoundaryInput = { role: defaultRole, content: rawInput };
+
+    if (looksLikeJson) {
+      let parsedJson: unknown;
+      let parsedOk = false;
+      try {
+        parsedJson = JSON.parse(trimmed);
+        parsedOk = true;
+      } catch (e) {
+        if (isJsonFile) {
+          logErr(`Invalid boundary JSON: ${(e as Error).message}`);
+          return 2;
+        }
+      }
+
+      if (parsedOk) {
+        if (Array.isArray(parsedJson)) {
+          boundaryInput = parsedJson as PromptMessageTurn[];
+        } else if (parsedJson && typeof parsedJson === "object") {
+          const obj = parsedJson as Record<string, unknown>;
+          if (
+            obj.customDelimiters !== undefined &&
+            (!Array.isArray(obj.customDelimiters) ||
+              !obj.customDelimiters.every((s) => typeof s === "string"))
+          ) {
+            logErr("Boundary JSON 'customDelimiters' must be an array of strings.");
+            return 2;
+          }
+          if (
+            obj.protectedContainers !== undefined &&
+            (!Array.isArray(obj.protectedContainers) ||
+              !obj.protectedContainers.every((s) => typeof s === "string"))
+          ) {
+            logErr("Boundary JSON 'protectedContainers' must be an array of strings.");
+            return 2;
+          }
+
+          if ("turns" in obj) {
+            boundaryInput = obj as unknown as PromptBoundaryInput;
+          } else if ("messages" in obj) {
+            if (!Array.isArray(obj.messages)) {
+              logErr("Boundary JSON 'messages' must be an array.");
+              return 2;
+            }
+            boundaryInput = {
+              turns: obj.messages as PromptMessageTurn[],
+              ...(Array.isArray(obj.customDelimiters)
+                ? { customDelimiters: obj.customDelimiters as string[] }
+                : {}),
+              ...(Array.isArray(obj.protectedContainers)
+                ? { protectedContainers: obj.protectedContainers as string[] }
+                : {}),
+            };
+          } else if ("role" in obj && "content" in obj) {
+            boundaryInput = obj as unknown as PromptMessageTurn;
+          } else if (values.role !== undefined) {
+            boundaryInput = { role: defaultRole, content: rawInput };
+          } else {
+            logErr(
+              "Boundary JSON must be an array of turns, a turn object ({ role, content }), or an object with 'turns' or 'messages'.",
+            );
+            return 2;
+          }
+        } else if (values.role !== undefined && !isJsonFile) {
+          boundaryInput = { role: defaultRole, content: rawInput };
+        } else {
+          logErr(
+            "Boundary JSON must be an array of turns, a turn object ({ role, content }), or an object with 'turns' or 'messages'.",
+          );
+          return 2;
+        }
+      }
+    }
+
+    let verdict;
+    try {
+      verdict = verifyPromptBoundary(boundaryInput, {
+        failOn: boundaryFailOn,
+        ...(cliContainers !== undefined ? { protectedContainers: cliContainers } : {}),
+        ...(cliDelimiters !== undefined ? { customDelimiters: cliDelimiters } : {}),
+        auditOptions: { rules, disable, policy },
+      });
+    } catch (e) {
+      logErr(`Invalid boundary payload: ${(e as Error).message}`);
+      return 2;
+    }
+
+    if (values.json) {
+      logOut(JSON.stringify(verdict, null, 2));
+    } else {
+      logOut("=== AgentGuard Prompt Boundary Check ===");
+      logOut(
+        `Action: ${verdict.action.toUpperCase()} | Turns: ${verdict.totalTurns} (Trusted: ${verdict.trustedTurns}, Untrusted: ${verdict.untrustedTurns}) | Violations: ${verdict.violations.length}`,
+      );
+      logOut(`Summary: ${verdict.summary}`);
+      for (const v of verdict.violations) {
+        logOut(
+          `- [${v.severity.toUpperCase()}] ${v.code} (turn[${v.turnIndex}]:${v.role}) ${v.message}`,
+        );
+      }
+    }
+
+    return verdict.ok ? 0 : 1;
   }
 
   // Security regression diff command comparing baseline vs target files
