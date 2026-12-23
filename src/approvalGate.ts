@@ -89,6 +89,11 @@ export interface ApprovalGateOptions {
   readonly nowMs?: number;
 }
 
+export interface ConsumedNonceEntry {
+  readonly nonce: string;
+  readonly expiresAtMs: number;
+}
+
 export interface ApprovalVerdict {
   readonly ok: boolean;
   readonly allowed: boolean;
@@ -98,6 +103,7 @@ export interface ApprovalVerdict {
   readonly requiresApproval: boolean;
   readonly approver?: string;
   readonly nonce?: string;
+  readonly expiresAtMs?: number;
   readonly violations: readonly ApprovalViolation[];
   readonly summary: string;
 }
@@ -407,6 +413,7 @@ export function evaluateApprovalRequest(
     requiresApproval,
     approver: verification.payload.approver,
     nonce: verification.payload.nonce,
+    expiresAtMs: verification.payload.expiresAtMs,
     violations: [],
     summary: `Action "${request.action}" approved by ${verification.payload.approver}`,
   };
@@ -444,7 +451,8 @@ export class ApprovalGate {
   ): ApprovalVerdict {
     const merged: ApprovalGateOptions = { ...this.options, ...overrides };
     const nowMs = request.nowMs ?? merged.nowMs ?? Date.now();
-    this.pruneExpiredNonces(nowMs);
+    const clockSkewMs = Math.max(0, merged.clockSkewMs ?? 0);
+    this.pruneExpiredNonces(nowMs - clockSkewMs);
 
     const verdict = evaluateApprovalRequest(request, merged);
     if (!verdict.ok || !verdict.nonce) {
@@ -473,21 +481,57 @@ export class ApprovalGate {
       };
     }
 
-    if (singleUse && request.approvalToken !== undefined) {
-      const check = verifyApprovalGrant(request.approvalToken, {
-        action: request.action,
-        arguments: request.arguments,
-        secretKey: merged.secretKey ?? "",
-        allowedApprovers: merged.allowedApprovers,
-        nowMs,
-        clockSkewMs: merged.clockSkewMs,
-      });
-      if (check.payload) {
-        this.consumedNonces.set(verdict.nonce, check.payload.expiresAtMs);
-      }
+    if (singleUse && verdict.expiresAtMs !== undefined) {
+      this.consumedNonces.set(verdict.nonce, verdict.expiresAtMs);
     }
 
     return verdict;
+  }
+
+  public getConsumedNonceCount(): number {
+    return this.consumedNonces.size;
+  }
+
+  /**
+   * Export active (non-expired) consumed nonces for external persistence across restarts.
+   */
+  public exportConsumedNonces(nowMs: number = this.options.nowMs ?? Date.now()): ConsumedNonceEntry[] {
+    const clockSkewMs = Math.max(0, this.options.clockSkewMs ?? 0);
+    this.pruneExpiredNonces(nowMs - clockSkewMs);
+    return Array.from(this.consumedNonces.entries()).map(([nonce, expiresAtMs]) => ({
+      nonce,
+      expiresAtMs,
+    }));
+  }
+
+  /**
+   * Hydrate consumed nonces from external storage, ignoring already-expired or malformed entries.
+   */
+  public importConsumedNonces(
+    entries: readonly ConsumedNonceEntry[],
+    nowMs: number = this.options.nowMs ?? Date.now(),
+  ): number {
+    const clockSkewMs = Math.max(0, this.options.clockSkewMs ?? 0);
+    const cutoff = nowMs - clockSkewMs;
+    let imported = 0;
+
+    for (const entry of entries) {
+      if (
+        !entry ||
+        typeof entry.nonce !== "string" ||
+        entry.nonce.trim().length === 0 ||
+        typeof entry.expiresAtMs !== "number" ||
+        !Number.isFinite(entry.expiresAtMs) ||
+        entry.expiresAtMs <= cutoff
+      ) {
+        continue;
+      }
+      const existing = this.consumedNonces.get(entry.nonce) ?? -Infinity;
+      this.consumedNonces.set(entry.nonce, Math.max(existing, entry.expiresAtMs));
+      imported++;
+    }
+
+    return imported;
   }
 
   public enforce(
