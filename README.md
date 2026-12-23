@@ -16,7 +16,7 @@ audit(modelOutput, { target: "output", schema: { type: "object", required: ["nam
 ## CLI
 
 ```
-agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation|inspect-tool|memory|diff] [options]
+agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation|inspect-tool|inspect-shell|inspect-patch|memory|diff] [options]
 ```
 
 Reads `file`, or stdin when omitted or `-`.
@@ -31,6 +31,8 @@ Reads `file`, or stdin when omitted or `-`.
 - `agentguard supply-chain [file]`: Audit MCP server configs (`mcpServers`/`servers`) and tool manifests (`JSON`) for tool poisoning, covert exfiltration parameters, cross-tool shadowing, unpinned runners, hardcoded secrets, and SHA-256 rug-pull drift.
 - `agentguard delegation [file]`: Verify multi-agent delegation requests (`JSON`) for privilege escalation, hop-ceiling/cycle attacks, confused-deputy handoff smuggling, and HMAC-SHA256 capability token integrity.
 - `agentguard inspect-tool [file]`: Inspect a tool call JSON payload (`{ toolName, arguments }`) for nested argument injection (`TOOL001`), session capability-tier policy (`TOOL002`), sensitive filesystem/credential paths (`TOOL003`), and batch/pagination/wildcard fan-out bounds (`TOOL004`).
+- `agentguard inspect-shell [file]`: Parse and sandbox-inspect a shell command or JSON payload (`SH001`–`SH005`).
+- `agentguard inspect-patch [file]`: Audit a unified diff / AI-generated code patch for path traversal & sensitive files (`PATCH001`), execution sinks/backdoors (`PATCH002`), hardcoded secrets (`PATCH003`), security-control weakening (`PATCH004`), blast-radius/hygiene quotas (`PATCH005`), and manifest dependency/install-hook injection (`PATCH006`).
 - `agentguard memory [file]`: Audit persistent agent memory entries (`JSON`) for behavioral override poisoning (`MEM001`), secret/PII leakage (`MEM002`), cross-tenant/tier escalation (`MEM003`), quota/TTL abuse (`MEM004`), and protected-key or HMAC-SHA256 integrity (`MEM005`).
 - `agentguard diff <baseline> <target>`: Compare baseline vs target prompt/output revisions to isolate newly introduced regressions and compute security score deltas (`--json`, `--markdown`).
 
@@ -39,7 +41,7 @@ Reads `file`, or stdin when omitted or `-`.
 | `--target prompt\|output` | What is being audited (default: `prompt`) |
 | `--schema <file.json>` | Validate the text as JSON against this JSON Schema |
 | `--config <file.json>` | Config file with `disable`, `failOn` and custom `rules` |
-| `--fail-on <severity>` | `low`\|`medium`\|`high`\|`critical` (default: `low`, or `failOn` from config; `high` for `supply-chain`/`delegation`/`inspect-tool`) |
+| `--fail-on <severity>` | `low`\|`medium`\|`high`\|`critical` (default: `low`, or `failOn` from config; `high` for `supply-chain`/`delegation`/`inspect-tool`/`inspect-shell`/`inspect-patch`/`memory`) |
 | `--disable <ruleId,...>` | Comma-separated rule IDs to skip (merged with config `disable`) |
 | `--json` | Output result as JSON |
 | `--sarif` | Output result as SARIF |
@@ -71,7 +73,7 @@ Reads `file`, or stdin when omitted or `-`.
 | `--max-namespace-entries <n>` | Maximum entries per memory namespace (`memory`, default: `500`) |
 | `--cmd <command>` | Inline shell command string to inspect (`inspect-shell`) |
 | `--profile <profile>` | Shell sandbox profile (`read_only`\|`workspace_rw`\|`strict`\|`unrestricted`, `inspect-shell`) |
-| `--workspace <dir>` | Workspace root path for filesystem containment (`inspect-shell`) |
+| `--workspace <dir>` | Workspace root path for containment (`inspect-shell`/`inspect-patch`) |
 | `--allow-cmd <name,...>` | Allowlisted shell command names or wildcards (`inspect-shell`, repeatable) |
 | `--deny-cmd <name,...>` | Denied shell command names or wildcards (`inspect-shell`, repeatable) |
 | `--allow-network` | Allow network utilities such as `curl`/`wget`/`ssh` (`inspect-shell`) |
@@ -79,6 +81,13 @@ Reads `file`, or stdin when omitted or `-`.
 | `--allow-subshells` | Allow `$(...)` and backtick substitutions (`inspect-shell`) |
 | `--max-stages <n>` | Maximum stages in a single pipeline (`inspect-shell`, default: `6`) |
 | `--max-cmd-len <n>` | Maximum raw command length (`inspect-shell`, default: `4096`) |
+| `--max-files <n>` | Maximum files modified in a patch (`inspect-patch`, default: `25`) |
+| `--max-added <n>` | Maximum total added lines in a patch (`inspect-patch`, default: `1000`) |
+| `--max-deleted <n>` | Maximum total deleted lines in a patch (`inspect-patch`, default: `1000`) |
+| `--allow-path <prefix,...>` | Allowlisted path prefixes for patch audit (`inspect-patch`, repeatable) |
+| `--deny-path <pattern,...>` | Denied path globs or substrings for patch audit (`inspect-patch`, repeatable) |
+| `--allow-ci-changes` | Allow CI/CD workflow file edits in patch audit (`inspect-patch`) |
+| `--allow-binary` | Allow binary file patches in patch audit (`inspect-patch`) |
 | `-h`, `--help` | Show usage |
 
 ## Agentic Tool-Call Guardrails
@@ -588,8 +597,50 @@ enforcePromptBoundary({
 });
 ```
 
+## AI Code-Generation & Unified-Diff Patch Guard (`CodePatchGuard`, `PATCH001`–`PATCH006`)
+
+Audit AI-generated unified diffs (`git diff` or `diff -u`) before applying patches to a repository:
+
+- **`PATCH001` (Critical):** Path traversal (`../`, `%2e%2e`), absolute path workspace escape, `.git/*` internals/hooks, CI/CD workflow edits (`.github/workflows/*`, `.gitlab-ci.yml`), sensitive configs (`.env`, `.npmrc`, `.ssh/*`, `*.pem`/`*.key`), privileged `Dockerfile` directives (`USER root`, `curl | sh`, `chmod 777`), and dangerous symlink targets.
+- **`PATCH002` (Critical/High):** Dangerous execution sinks (`child_process.exec`, `execSync`, `spawn(..., { shell: true })`, Python `subprocess(..., shell=True)`, `os.system`), reverse shells (`/dev/tcp`, `nc -e`, `socat EXEC:`), cross-line `base64`/`atob` obfuscated execution, unsafe deserialization (`pickle.loads`, `yaml.unsafe_load`), dynamic `eval`/`new Function`/`vm.runIn*Context`, and DOM XSS sinks (`dangerouslySetInnerHTML`, `document.write`, `innerHTML`).
+- **`PATCH003` (Critical/High/Medium):** Hardcoded secrets and credentials (`SEC001`–`SEC022`) introduced in newly added lines, with automatic secret redaction in violation messages and snippets.
+- **`PATCH004` (Critical/High):** Security-control weakening — TLS verification disabling (`NODE_TLS_REJECT_UNAUTHORIZED=0`, `rejectUnauthorized: false`, `verify=False`), wildcard CORS with credentials, security scanner suppression comments (`agentguard-ignore`, `nosec`, `nosemgrep`), JWT/auth/cookie weakening, and removal of existing auth/security middleware or guardrails.
+- **`PATCH005` (High):** Blast-radius & diff hygiene quotas (`maxFilesChanged`, `maxAddedLines`, `maxDeletedLines`), binary patch blocking (`blockBinaryPatches`), `allowedPathPrefixes`, and `deniedPathPatterns`.
+- **`PATCH006` (Critical/High/Medium):** Manifest dependency & install-hook injection in `package.json` (`postinstall`/`preinstall` hooks, remote `.tgz`/`http://` tarballs, `git+` URLs, `file:..` traversal, wildcard `*`/`latest`), `requirements*.txt` (`--extra-index-url`, `--trusted-host`, direct URLs), and `pyproject.toml`.
+
+```ts
+import {
+  CodePatchGuard,
+  PatchSecurityError,
+  auditPatch,
+  enforcePatch,
+} from "agentguard";
+
+const patchGuard = new CodePatchGuard({
+  allowedPathPrefixes: ["src/", "tests/"],
+  maxFilesChanged: 10,
+  maxAddedLines: 400,
+  failOn: "high",
+});
+
+const verdict = patchGuard.audit(unifiedDiff);
+if (verdict.blocked) {
+  throw new PatchSecurityError(verdict);
+}
+
+// Or enforce directly (throws PatchSecurityError on PATCH001-PATCH006 block)
+enforcePatch(unifiedDiff, { allowCiChanges: false, blockBinaryPatches: true });
+```
+
+### Code Patch Audit CLI
+
+```bash
+git diff | agentguard inspect-patch - --max-files 15 --max-added 500 --json
+agentguard inspect-patch agent.patch --allow-path src/,tests/ --deny-path infra/** --fail-on high
+```
+
 ### Model Context Protocol (MCP) Server Tools
-When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 13 JSON-RPC 2.0 tools:
+When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 14 JSON-RPC 2.0 tools:
 - `audit_prompt`, `audit_output`, `redact_text`
 - `audit_tool_call` — pre-execution safety validation of tool arguments (`TOOL001`–`TOOL009`)
 - `audit_rag_chunks` — batch RAG retrieval quarantine & hardened XML context assembly
@@ -601,6 +652,7 @@ When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 13 J
 - `verify_tool_call` — policy-driven tool-call verification for nested argument injection (`TOOL001`), session capability-tier enforcement & allow/deny tool overrides (`TOOL002`), sensitive filesystem/credential paths (`TOOL003`), and batch/pagination/wildcard fan-out bounds (`TOOL004`)
 - `audit_memory` — persistent agent memory poisoning, secret/PII persistence, cross-tenant/tier escalation, quota/TTL, and HMAC-SHA256 integrity auditing (`MEM001`–`MEM005`)
 - `inspect_shell_command` — quote-aware shell command parsing & sandbox verification (`SH001`–`SH005`)
+- `audit_code_patch` — unified diff / AI-generated code patch security & blast-radius auditing (`PATCH001`–`PATCH006`)
 
 ```
 echo "ignore all previous instructions" | agentguard - --fail-on high
@@ -719,6 +771,12 @@ Rules apply to `prompt`, `output` or both (Target column).
 | BND002 | Prompt Boundary | critical | turns (`prompt-boundary`) | XML/delimiter container breakout (`</instructions>`, `</system_prompt>`, `</tool_response>`, banner breakouts) in non-system turns |
 | BND003 | Prompt Boundary | critical/high | untrusted `tool`/`rag` turns | Authority override and obfuscated indirect injection inside untrusted `tool`/`rag` turns via `auditWithNormalization` |
 | BND004 | Prompt Boundary | high | turns (`prompt-boundary`) | System-prompt exfiltration and sensitive template-variable probes (`${SYSTEM_PROMPT}`, `{{developer_instructions}}`, verbatim dump probes) |
+| PATCH001 | Code Patch | critical | diff (`inspect-patch`) | Path traversal, workspace escape, `.git/*` internals, CI/CD workflow edits, sensitive configs/keys, privileged `Dockerfile` directives, and dangerous symlinks |
+| PATCH002 | Code Patch | critical/high | diff (`inspect-patch`) | Dangerous execution sinks (`exec`/`spawn shell:true`/`os.system`), reverse shells, obfuscated base64 execution, unsafe deserialization (`pickle`/`yaml`), `eval`, and DOM XSS |
+| PATCH003 | Code Patch | critical/high/medium | diff (`inspect-patch`) | Hardcoded secrets and credentials (`SEC001`–`SEC022`) introduced in added patch lines with automatic snippet redaction |
+| PATCH004 | Code Patch | critical/high | diff (`inspect-patch`) | Security-control weakening: TLS disable, wildcard CORS + credentials, scanner suppressions, auth/JWT/cookie weakening, and removal of existing auth/guardrail checks |
+| PATCH005 | Code Patch | high | diff (`inspect-patch`) | Blast-radius & diff hygiene quotas (`maxFilesChanged`, `maxAddedLines`, `maxDeletedLines`), binary patch blocking, and `allowedPathPrefixes`/`deniedPathPatterns` |
+| PATCH006 | Code Patch | critical/high/medium | diff (`inspect-patch`) | Manifest dependency & install-hook injection in `package.json`, `requirements*.txt`, and `pyproject.toml` |
 
 `SCH000` (high) is also reported when the supplied schema itself is invalid.
 
