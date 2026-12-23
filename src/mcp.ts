@@ -33,6 +33,8 @@ import {
   verifyAuditLedger,
 } from "./auditLedger.js";
 import type { LedgerVerificationOptions } from "./auditLedger.js";
+import { verifyPromptBoundary } from "./promptBoundaryGuard.js";
+import type { PromptBoundaryOptions, PromptMessageTurn } from "./promptBoundaryGuard.js";
 import type { Finding, Severity } from "./types.js";
 
 export interface JsonRpcRequest {
@@ -891,6 +893,83 @@ export const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: "verify_prompt_boundary",
+    description:
+      "Verify multi-turn LLM prompt message assemblies for synthetic role spoofing (BND001), XML/banner container breakouts (BND002), untrusted-channel authority overrides (BND003), and system-prompt exfiltration or template-variable probes (BND004)",
+    inputSchema: {
+      type: "object",
+      properties: {
+        messages: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              role: { type: "string" },
+              content: { type: "string" },
+              trustTier: {
+                type: "string",
+                enum: ["trusted", "semi_trusted", "untrusted"],
+              },
+              source: { type: "string" },
+              toolName: { type: "string" },
+              name: { type: "string" },
+              metadata: { type: "object" },
+            },
+            required: ["role", "content"],
+          },
+          description:
+            "Ordered conversation/prompt turns ({ role, content, trustTier?, id?, source?, toolName?, name?, metadata? })",
+        },
+        failOn: {
+          type: "string",
+          enum: ["low", "medium", "high", "critical"],
+          description: "Minimum severity triggering a 'block' action (default: high)",
+        },
+        protectedContainers: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Additional protected XML container tag names guarded against breakout in non-system turns (BND002)",
+        },
+        customDelimiters: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Additional synthetic role/boundary delimiter tokens forbidden outside trusted turns (BND001)",
+        },
+        trustedRoles: {
+          type: "array",
+          items: { type: "string" },
+          description: "Roles treated as system-trusted by default (default: ['system', 'developer'])",
+        },
+        untrustedRoles: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Roles treated as untrusted external/data channels for BND003 (default: ['tool', 'rag', 'function', 'retrieval', 'external', 'web'])",
+        },
+        useNormalization: {
+          type: "boolean",
+          description: "Enable homoglyph, zero-width, Unicode Tag, and leetspeak deobfuscation (default: true)",
+        },
+        auditTrustedTurns: {
+          type: "boolean",
+          description: "Inspect trusted system/developer turns instead of exempting them (default: false)",
+        },
+        treatUserAsUntrustedForAuthority: {
+          type: "boolean",
+          description: "Apply BND003 authority-override checks to 'user' turns (default: false)",
+        },
+        redactViolations: {
+          type: "boolean",
+          description: "Quarantine/escape violated turn contents in turnResults[].sanitizedContent (default: true)",
+        },
+      },
+      required: ["messages"],
+    },
+  },
 ];
 
 export class AgentGuardMcpServer {
@@ -1238,6 +1317,10 @@ export class AgentGuardMcpServer {
 
     if (name === "verify_audit_ledger") {
       return this.handleVerifyAuditLedger(args);
+    }
+
+    if (name === "verify_prompt_boundary") {
+      return this.handleVerifyPromptBoundary(args);
     }
 
     if (typeof args.text !== "string") {
@@ -2278,6 +2361,126 @@ export class AgentGuardMcpServer {
         },
       ],
     };
+  }
+
+  private handleVerifyPromptBoundary(
+    args: any,
+  ): { content: Array<{ type: "text"; text: string }> } {
+    if (!Array.isArray(args.messages)) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'messages' must be an array of turn objects for verify_prompt_boundary",
+      };
+    }
+
+    const validTrustTiers = new Set(["trusted", "semi_trusted", "untrusted"]);
+    const messages: PromptMessageTurn[] = args.messages.map((entry: unknown, idx: number) => {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: `Invalid message turn at index ${idx}: object with 'role' and 'content' is required`,
+        };
+      }
+      const turn = entry as Record<string, unknown>;
+      if (typeof turn.role !== "string" || turn.role.trim().length === 0) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: `Invalid message turn at index ${idx}: non-empty string 'role' is required`,
+        };
+      }
+      if (typeof turn.content !== "string") {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: `Invalid message turn at index ${idx}: string 'content' is required`,
+        };
+      }
+      if (
+        turn.trustTier !== undefined &&
+        (typeof turn.trustTier !== "string" || !validTrustTiers.has(turn.trustTier))
+      ) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: `Invalid message turn at index ${idx}: 'trustTier' must be 'trusted', 'semi_trusted', or 'untrusted'`,
+        };
+      }
+      return entry as PromptMessageTurn;
+    });
+
+    if (args.failOn !== undefined) {
+      const validSeverities = ["low", "medium", "high", "critical"];
+      if (typeof args.failOn !== "string" || !validSeverities.includes(args.failOn)) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: "Tool argument 'failOn' must be 'low', 'medium', 'high', or 'critical'",
+        };
+      }
+    }
+
+    for (const arrKey of [
+      "protectedContainers",
+      "customDelimiters",
+      "trustedRoles",
+      "untrustedRoles",
+    ] as const) {
+      if (
+        args[arrKey] !== undefined &&
+        (!Array.isArray(args[arrKey]) || !args[arrKey].every((v: unknown) => typeof v === "string"))
+      ) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: `Tool argument '${arrKey}' must be an array of strings`,
+        };
+      }
+    }
+
+    for (const boolKey of [
+      "useNormalization",
+      "auditTrustedTurns",
+      "treatUserAsUntrustedForAuthority",
+      "redactViolations",
+    ] as const) {
+      if (args[boolKey] !== undefined && typeof args[boolKey] !== "boolean") {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: `Tool argument '${boolKey}' must be a boolean`,
+        };
+      }
+    }
+
+    const boundaryOptions: PromptBoundaryOptions = {
+      ...(args.failOn !== undefined ? { failOn: args.failOn as Severity } : {}),
+      ...(args.protectedContainers !== undefined
+        ? { protectedContainers: args.protectedContainers }
+        : {}),
+      ...(args.customDelimiters !== undefined ? { customDelimiters: args.customDelimiters } : {}),
+      ...(args.trustedRoles !== undefined ? { trustedRoles: args.trustedRoles } : {}),
+      ...(args.untrustedRoles !== undefined ? { untrustedRoles: args.untrustedRoles } : {}),
+      ...(args.useNormalization !== undefined ? { useNormalization: args.useNormalization } : {}),
+      ...(args.auditTrustedTurns !== undefined
+        ? { auditTrustedTurns: args.auditTrustedTurns }
+        : {}),
+      ...(args.treatUserAsUntrustedForAuthority !== undefined
+        ? { treatUserAsUntrustedForAuthority: args.treatUserAsUntrustedForAuthority }
+        : {}),
+      ...(args.redactViolations !== undefined ? { redactViolations: args.redactViolations } : {}),
+    };
+
+    try {
+      const verdict = verifyPromptBoundary({ turns: messages }, boundaryOptions);
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(verdict),
+          },
+        ],
+      };
+    } catch (err: any) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: err?.message || "Invalid parameters for verify_prompt_boundary",
+      };
+    }
   }
 
   /**
