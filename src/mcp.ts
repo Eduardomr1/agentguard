@@ -35,6 +35,18 @@ import {
 import type { LedgerVerificationOptions } from "./auditLedger.js";
 import { verifyPromptBoundary } from "./promptBoundaryGuard.js";
 import type { PromptBoundaryOptions, PromptMessageTurn } from "./promptBoundaryGuard.js";
+import {
+  ALL_FILE_ACCESS_PROFILES,
+  ALL_FILE_OPERATIONS,
+  auditFileAccess,
+  auditFileAccessBatch,
+} from "./fileAccessGuard.js";
+import type {
+  FileAccessGuardOptions,
+  FileAccessProfile,
+  FileAccessRequest,
+  FileOperation,
+} from "./fileAccessGuard.js";
 import type { Finding, Severity } from "./types.js";
 
 export interface JsonRpcRequest {
@@ -970,6 +982,120 @@ export const MCP_TOOLS = [
       required: ["messages"],
     },
   },
+  {
+    name: "audit_file_access",
+    description:
+      "Audit one or more agent filesystem operations (read/write/append/delete/move/copy/list/mkdir/chmod) for path traversal, credential access, config tampering, destructive deletions, secret writes, and cross-boundary exfiltration (FS001-FS006)",
+    inputSchema: {
+      type: "object",
+      properties: {
+        operation: {
+          type: "string",
+          enum: ["read", "write", "append", "delete", "move", "copy", "list", "mkdir", "chmod"],
+          description: "Filesystem operation for a single request",
+        },
+        path: {
+          type: "string",
+          description: "Target filesystem path for a single request",
+        },
+        targetPath: {
+          type: "string",
+          description: "Destination path for move/copy operations",
+        },
+        content: {
+          type: "string",
+          description: "Optional UTF-8 payload being written (write/append)",
+        },
+        contentBytes: {
+          type: "number",
+          description: "Optional explicit byte size for write/append payload",
+        },
+        mode: {
+          type: ["string", "number"],
+          description: "Optional permission mode for chmod (e.g. '0644', '4755', '+x')",
+        },
+        recursive: {
+          type: "boolean",
+          description: "Whether the operation is recursive",
+        },
+        force: {
+          type: "boolean",
+          description: "Whether force/overwrite semantics are requested",
+        },
+        requests: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              operation: { type: "string" },
+              path: { type: "string" },
+              targetPath: { type: "string" },
+              content: { type: "string" },
+              contentBytes: { type: "number" },
+              mode: { type: ["string", "number"] },
+              recursive: { type: "boolean" },
+              force: { type: "boolean" },
+            },
+            required: ["operation", "path"],
+          },
+          description: "Batch array of filesystem requests (mutually exclusive with single operation/path)",
+        },
+        workspaceRoot: {
+          type: "string",
+          description: "Workspace root directory for containment enforcement (FS001)",
+        },
+        profile: {
+          type: "string",
+          enum: ["read_only", "workspace_rw", "strict", "permissive"],
+          description: "Sandbox profile (default: workspace_rw)",
+        },
+        allowedPathPrefixes: {
+          type: "array",
+          items: { type: "string" },
+          description: "Allowlisted normalized path prefixes",
+        },
+        deniedPathPatterns: {
+          type: "array",
+          items: { type: "string" },
+          description: "Denied path globs or substrings",
+        },
+        allowCiChanges: {
+          type: "boolean",
+          description: "Allow mutating CI/CD workflow files (default: false)",
+        },
+        allowSensitiveRead: {
+          type: "boolean",
+          description: "Downgrade sensitive file reads in permissive profile (default: false)",
+        },
+        maxWriteBytes: {
+          type: "number",
+          description: "Maximum UTF-8 bytes per write/append (default: 1048576)",
+        },
+        deniedExtensions: {
+          type: "array",
+          items: { type: "string" },
+          description: "Additional denied file extensions for writes",
+        },
+        scanWriteSecrets: {
+          type: "boolean",
+          description: "Scan written text content for hardcoded secrets (default: true)",
+        },
+        maxBatchOperations: {
+          type: "number",
+          description: "Maximum operations per batch (default: 50)",
+        },
+        maxDeletionsPerBatch: {
+          type: "number",
+          description: "Maximum deletions per batch (default: 10)",
+        },
+        failOn: {
+          type: "string",
+          enum: ["low", "medium", "high", "critical"],
+          description: "Minimum severity triggering a 'block' action (default: high)",
+        },
+      },
+    },
+  },
 ];
 
 export class AgentGuardMcpServer {
@@ -1321,6 +1447,10 @@ export class AgentGuardMcpServer {
 
     if (name === "verify_prompt_boundary") {
       return this.handleVerifyPromptBoundary(args);
+    }
+
+    if (name === "audit_file_access") {
+      return this.handleAuditFileAccess(args);
     }
 
     if (typeof args.text !== "string") {
@@ -2479,6 +2609,118 @@ export class AgentGuardMcpServer {
       throw {
         code: JSON_RPC_ERRORS.INVALID_PARAMS,
         message: err?.message || "Invalid parameters for verify_prompt_boundary",
+      };
+    }
+  }
+
+  private handleAuditFileAccess(args: any): any {
+    if (args.profile !== undefined) {
+      if (
+        typeof args.profile !== "string" ||
+        !ALL_FILE_ACCESS_PROFILES.includes(args.profile as FileAccessProfile)
+      ) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: `Tool argument 'profile' must be one of: ${ALL_FILE_ACCESS_PROFILES.join(", ")}`,
+        };
+      }
+    }
+
+    if (args.failOn !== undefined) {
+      const validSeverities = ["low", "medium", "high", "critical"];
+      if (typeof args.failOn !== "string" || !validSeverities.includes(args.failOn)) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: "Tool argument 'failOn' must be 'low', 'medium', 'high', or 'critical'",
+        };
+      }
+    }
+
+    for (const arrKey of [
+      "allowedPathPrefixes",
+      "deniedPathPatterns",
+      "deniedExtensions",
+    ] as const) {
+      if (
+        args[arrKey] !== undefined &&
+        (!Array.isArray(args[arrKey]) || !args[arrKey].every((v: unknown) => typeof v === "string"))
+      ) {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: `Tool argument '${arrKey}' must be an array of strings`,
+        };
+      }
+    }
+
+    const opts: FileAccessGuardOptions = {
+      ...(typeof args.workspaceRoot === "string" ? { workspaceRoot: args.workspaceRoot } : {}),
+      ...(args.profile !== undefined ? { profile: args.profile as FileAccessProfile } : {}),
+      ...(args.allowedPathPrefixes !== undefined
+        ? { allowedPathPrefixes: args.allowedPathPrefixes }
+        : {}),
+      ...(args.deniedPathPatterns !== undefined
+        ? { deniedPathPatterns: args.deniedPathPatterns }
+        : {}),
+      ...(typeof args.allowCiChanges === "boolean" ? { allowCiChanges: args.allowCiChanges } : {}),
+      ...(typeof args.allowSensitiveRead === "boolean"
+        ? { allowSensitiveRead: args.allowSensitiveRead }
+        : {}),
+      ...(typeof args.maxWriteBytes === "number" ? { maxWriteBytes: args.maxWriteBytes } : {}),
+      ...(args.deniedExtensions !== undefined ? { deniedExtensions: args.deniedExtensions } : {}),
+      ...(typeof args.scanWriteSecrets === "boolean"
+        ? { scanWriteSecrets: args.scanWriteSecrets }
+        : {}),
+      ...(typeof args.maxBatchOperations === "number"
+        ? { maxBatchOperations: args.maxBatchOperations }
+        : {}),
+      ...(typeof args.maxDeletionsPerBatch === "number"
+        ? { maxDeletionsPerBatch: args.maxDeletionsPerBatch }
+        : {}),
+      ...(args.failOn !== undefined ? { failOn: args.failOn as Severity } : {}),
+    };
+
+    try {
+      if (args.requests !== undefined) {
+        if (!Array.isArray(args.requests)) {
+          throw new Error("Tool argument 'requests' must be an array of file access requests");
+        }
+        const report = auditFileAccessBatch(args.requests as FileAccessRequest[], opts);
+        return {
+          content: [{ type: "text", text: JSON.stringify(report) }],
+        };
+      }
+
+      if (
+        typeof args.operation !== "string" ||
+        !ALL_FILE_OPERATIONS.includes(args.operation as FileOperation)
+      ) {
+        throw new Error(
+          `Tool argument 'operation' must be one of: ${ALL_FILE_OPERATIONS.join(", ")}`,
+        );
+      }
+      if (typeof args.path !== "string" || args.path.trim().length === 0) {
+        throw new Error("Tool argument 'path' must be a non-empty string");
+      }
+
+      const req: FileAccessRequest = {
+        operation: args.operation as FileOperation,
+        path: args.path,
+        ...(typeof args.targetPath === "string" ? { targetPath: args.targetPath } : {}),
+        ...(typeof args.content === "string" ? { content: args.content } : {}),
+        ...(typeof args.contentBytes === "number" ? { contentBytes: args.contentBytes } : {}),
+        ...(args.mode !== undefined ? { mode: args.mode } : {}),
+        ...(typeof args.recursive === "boolean" ? { recursive: args.recursive } : {}),
+        ...(typeof args.force === "boolean" ? { force: args.force } : {}),
+      };
+
+      const verdict = auditFileAccess(req, opts);
+      return {
+        content: [{ type: "text", text: JSON.stringify(verdict) }],
+      };
+    } catch (err: any) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: err?.message || "Invalid parameters for audit_file_access",
       };
     }
   }

@@ -48,10 +48,20 @@ import {
 } from "./auditLedger.js";
 import { verifyPromptBoundary } from "./promptBoundaryGuard.js";
 import type { PromptBoundaryInput, PromptMessageTurn } from "./promptBoundaryGuard.js";
+import {
+  ALL_FILE_ACCESS_PROFILES,
+  auditFileAccess,
+  auditFileAccessBatch,
+} from "./fileAccessGuard.js";
+import type {
+  FileAccessGuardOptions,
+  FileAccessProfile,
+  FileAccessRequest,
+} from "./fileAccessGuard.js";
 import type { Category, PolicyConfig, Severity, Target } from "./types.js";
 import { AgentGuardWatcher } from "./watch.js";
 
-const USAGE = `agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation|inspect-tool|inspect-shell|inspect-patch|memory|ledger|check-boundary|diff] [options]
+const USAGE = `agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation|inspect-tool|inspect-shell|inspect-patch|inspect-file-access|memory|ledger|check-boundary|diff] [options]
 
 Commands:
   agentguard [file|-]            audit a single file or stdin
@@ -65,6 +75,7 @@ Commands:
   agentguard inspect-tool [file] inspect a tool call JSON payload for injection, tier, path & fan-out policy
   agentguard inspect-shell [file] parse & sandbox-inspect a shell command or JSON payload (SH001-SH005)
   agentguard inspect-patch [file] audit a unified diff / AI code patch for security & hygiene (PATCH001-PATCH006)
+  agentguard inspect-file-access [file|-] audit agent filesystem operations JSON for traversal, secrets & tampering (FS001-FS006)
   agentguard memory [file]       audit persistent agent memory entries (JSON) for poisoning, leaks & integrity
   agentguard ledger [file|-]     verify SHA-256/HMAC audit ledger chain (JSON/JSONL, LED001-LED004)
   agentguard check-boundary [file|-] verify multi-turn prompt boundaries & role separation (BND001-BND004)
@@ -113,7 +124,7 @@ Options:
   --max-namespace-entries <n>    maximum entries per memory namespace (memory, default: 500)
   --cmd <command>                inline shell command string to inspect (inspect-shell)
   --profile <profile>            shell sandbox profile (read_only|workspace_rw|strict|unrestricted)
-  --workspace <dir>              workspace root path for containment (inspect-shell/inspect-patch)
+  --workspace <dir>              workspace root path for containment (inspect-shell/inspect-patch/inspect-file-access)
   --allow-cmd <name,...>         allowlisted shell commands (inspect-shell, repeatable)
   --deny-cmd <name,...>          denied shell commands (inspect-shell, repeatable)
   --allow-network                allow network commands like curl/wget/ssh (inspect-shell)
@@ -126,7 +137,8 @@ Options:
   --max-deleted <n>              maximum deleted lines in a patch (inspect-patch, default: 1000)
   --allow-path <prefix,...>      allowlisted path prefixes for patch audit (inspect-patch, repeatable)
   --deny-path <pattern,...>      denied path globs/substrings for patch audit (inspect-patch, repeatable)
-  --allow-ci-changes             allow CI/CD workflow file edits in patch audit (inspect-patch)
+  --allow-ci-changes             allow CI/CD workflow file edits in patch/file-access audit (inspect-patch/inspect-file-access)
+  --max-write-bytes <n>          maximum write payload bytes permitted (inspect-file-access, default: 1048576)
   --allow-binary                 allow binary file patches in patch audit (inspect-patch)
   --require-hmac                 require valid HMAC-SHA256 signatures on all ledger entries (ledger)
   --stdin                        read prompt text or JSON turns from stdin (check-boundary)
@@ -225,6 +237,7 @@ export async function runCli(
         "allow-path": { type: "string", multiple: true },
         "deny-path": { type: "string", multiple: true },
         "allow-ci-changes": { type: "boolean", default: false },
+        "max-write-bytes": { type: "string" },
         "allow-binary": { type: "boolean", default: false },
         "require-hmac": { type: "boolean", default: false },
         stdin: { type: "boolean", default: false },
@@ -770,6 +783,122 @@ export async function runCli(
     }
 
     return verdict.ok ? 0 : 1;
+  }
+
+  // AI code-generation & unified-diff patch security inspection
+  if (positionals[0] === "inspect-file-access") {
+    const profileRaw = values.profile ?? "workspace_rw";
+    if (!ALL_FILE_ACCESS_PROFILES.includes(profileRaw as FileAccessProfile)) {
+      logErr(
+        `Invalid --profile: expected one of ${ALL_FILE_ACCESS_PROFILES.join(", ")}.`,
+      );
+      return 2;
+    }
+
+    let maxWriteBytes: number | undefined;
+    if (values["max-write-bytes"] !== undefined) {
+      const n = Number(values["max-write-bytes"]);
+      if (!Number.isInteger(n) || n < 0) {
+        logErr("Invalid --max-write-bytes: expected a non-negative integer.");
+        return 2;
+      }
+      maxWriteBytes = n;
+    }
+
+    const splitFlags = (entries: readonly string[] | undefined): string[] | undefined => {
+      if (!entries || entries.length === 0) return undefined;
+      const items = entries
+        .flatMap((entry) => entry.split(","))
+        .map((s) => s.trim())
+        .filter(Boolean);
+      return items.length > 0 ? items : undefined;
+    };
+
+    const allowedPathPrefixes = splitFlags(values["allow-path"]);
+    const deniedPathPatterns = splitFlags(values["deny-path"]);
+    const fsFailOn = (values["fail-on"] ?? cfg.failOn ?? "high") as Severity;
+
+    const src = positionals[1] ?? "-";
+    let rawJson = "";
+    try {
+      rawJson = readSrc(src);
+    } catch (e) {
+      logErr(`Error reading file-access input: ${(e as Error).message}`);
+      return 2;
+    }
+
+    let parsedPayload: unknown;
+    try {
+      parsedPayload = JSON.parse(rawJson);
+    } catch (e) {
+      logErr(`Invalid JSON for inspect-file-access: ${(e as Error).message}`);
+      return 2;
+    }
+
+    const fsOpts: FileAccessGuardOptions = {
+      ...(values.workspace !== undefined ? { workspaceRoot: values.workspace } : {}),
+      profile: profileRaw as FileAccessProfile,
+      ...(allowedPathPrefixes !== undefined ? { allowedPathPrefixes } : {}),
+      ...(deniedPathPatterns !== undefined ? { deniedPathPatterns } : {}),
+      ...(values["allow-ci-changes"] ? { allowCiChanges: true } : {}),
+      ...(maxWriteBytes !== undefined ? { maxWriteBytes } : {}),
+      ...(disable.length > 0 ? { disableSecretRules: disable } : {}),
+      failOn: fsFailOn,
+    };
+
+    try {
+      const isBatchArray = Array.isArray(parsedPayload);
+      const isWrappedBatch =
+        !isBatchArray &&
+        parsedPayload !== null &&
+        typeof parsedPayload === "object" &&
+        Array.isArray((parsedPayload as Record<string, unknown>).requests);
+
+      if (isBatchArray || isWrappedBatch) {
+        const reqs = (
+          isBatchArray
+            ? parsedPayload
+            : (parsedPayload as { requests: FileAccessRequest[] }).requests
+        ) as FileAccessRequest[];
+        const report = auditFileAccessBatch(reqs, fsOpts);
+        if (values.json) {
+          logOut(JSON.stringify(report, null, 2));
+        } else {
+          logOut("=== AgentGuard Filesystem Access Audit (Batch) ===");
+          logOut(
+            `Action: ${report.action.toUpperCase()} | Profile: ${report.profile} | Requests: ${report.totalRequests} | Allowed: ${report.allowedCount} | Warned: ${report.warnedCount} | Blocked: ${report.blockedCount}`,
+          );
+          logOut(`Summary: ${report.summary}`);
+          for (const bv of report.batchViolations) {
+            logOut(`- [${bv.severity.toUpperCase()}] ${bv.code} ${bv.message}`);
+          }
+          for (const res of report.results) {
+            for (const v of res.violations) {
+              logOut(`- [${v.severity.toUpperCase()}] ${v.code} (${res.operation} ${res.normalizedPath.posixPath}) ${v.message}`);
+            }
+          }
+        }
+        return report.ok ? 0 : 1;
+      }
+
+      const verdict = auditFileAccess(parsedPayload as FileAccessRequest, fsOpts);
+      if (values.json) {
+        logOut(JSON.stringify(verdict, null, 2));
+      } else {
+        logOut("=== AgentGuard Filesystem Access Audit ===");
+        logOut(
+          `Action: ${verdict.action.toUpperCase()} | Profile: ${verdict.profile} | Operation: ${verdict.operation} | Path: ${verdict.normalizedPath.posixPath}`,
+        );
+        logOut(`Summary: ${verdict.summary}`);
+        for (const v of verdict.violations) {
+          logOut(`- [${v.severity.toUpperCase()}] ${v.code} ${v.message}`);
+        }
+      }
+      return verdict.ok ? 0 : 1;
+    } catch (e) {
+      logErr(`Invalid file-access payload: ${(e as Error).message}`);
+      return 2;
+    }
   }
 
   // AI code-generation & unified-diff patch security inspection
