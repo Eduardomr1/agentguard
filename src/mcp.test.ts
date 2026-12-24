@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { signDelegationGrant } from "./delegationGuard.js";
 import { signMemoryEntry } from "./memoryGuard.js";
 import { AuditLedger } from "./auditLedger.js";
+import { AuditTrail } from "./auditTrail.js";
 import { AgentGuardMcpServer, JSON_RPC_ERRORS, MCP_TOOLS } from "./mcp.js";
 
 describe("AgentGuardMcpServer", () => {
@@ -76,7 +77,7 @@ describe("AgentGuardMcpServer", () => {
       const res = JSON.parse(resStr!);
 
       expect(res.id).toBe(2);
-      expect(res.result.tools).toHaveLength(17);
+      expect(res.result.tools).toHaveLength(18);
 
       const toolNames = res.result.tools.map((t: any) => t.name);
       expect(toolNames).toContain("audit_prompt");
@@ -96,6 +97,7 @@ describe("AgentGuardMcpServer", () => {
       expect(toolNames).toContain("verify_audit_ledger");
       expect(toolNames).toContain("verify_prompt_boundary");
       expect(toolNames).toContain("audit_file_access");
+      expect(toolNames).toContain("verify_audit_trail");
 
       const auditPrompt = res.result.tools.find(
         (t: any) => t.name === "audit_prompt",
@@ -475,7 +477,7 @@ describe("AgentGuardMcpServer", () => {
 
       const parsed = JSON.parse(outputText.trim());
       expect(parsed.id).toBe(500);
-      expect(parsed.result.tools).toHaveLength(17);
+      expect(parsed.result.tools).toHaveLength(18);
     });
   });
 
@@ -1947,6 +1949,229 @@ describe("AgentGuardMcpServer", () => {
           ))!,
         );
         expect(res.error?.code, `Expected INVALID_PARAMS for id=${testCase.id}`).toBe(
+          JSON_RPC_ERRORS.INVALID_PARAMS,
+        );
+      }
+    });
+  });
+
+  describe("tools/call - verify_audit_trail", () => {
+    it("exposes schema for verify_audit_trail", () => {
+      const tool = MCP_TOOLS.find((t) => t.name === "verify_audit_trail");
+      expect(tool).toBeDefined();
+      expect(tool?.inputSchema.properties).toHaveProperty("entries");
+      expect(tool?.inputSchema.properties).toHaveProperty("jsonl");
+      expect(tool?.inputSchema.properties).toHaveProperty("secretKey");
+      expect(tool?.inputSchema.properties).toHaveProperty("requireSignature");
+      expect(tool?.inputSchema.properties).toHaveProperty("enforceMonotonicTimestamps");
+      expect(tool?.inputSchema.properties).toHaveProperty("scanForLeakedSecrets");
+    });
+
+    it("verifies intact HMAC-signed JSONL trails and returns compliance analytics", async () => {
+      const server = new AgentGuardMcpServer();
+      const key = "mcp-trail-hmac-key";
+      const trail = new AuditTrail({ secretKey: key });
+      trail.append({
+        eventType: "prompt_audit",
+        verdict: "allow",
+        actor: "planner",
+        sessionId: "s-10",
+        summary: "Clean prompt",
+        timestampMs: 1000,
+      });
+      trail.append({
+        eventType: "shell_exec",
+        verdict: "block",
+        actor: "coder",
+        sessionId: "s-10",
+        ruleCodes: ["SH002"],
+        summary: "Blocked privilege escalation",
+        timestampMs: 2500,
+      });
+
+      const okRes = JSON.parse(
+        (await server.processLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1801,
+            method: "tools/call",
+            params: {
+              name: "verify_audit_trail",
+              arguments: {
+                jsonl: trail.toJsonl(),
+                secretKey: key,
+                requireSignature: true,
+              },
+            },
+          }),
+        ))!,
+      );
+      const okData = JSON.parse(okRes.result.content[0].text);
+      expect(okData.ok).toBe(true);
+      expect(okData.valid).toBe(true);
+      expect(okData.verification.ok).toBe(true);
+      expect(okData.verification.verifiedEntries).toBe(2);
+      expect(okData.verification.firstBrokenSeq).toBeNull();
+      expect(okData.summary.totalEntries).toBe(2);
+      expect(okData.summary.byVerdict).toEqual({ allow: 1, warn: 0, block: 1 });
+      expect(okData.summary.blockRate).toBeCloseTo(0.5);
+      expect(okData.summary.topRuleCodes).toEqual([{ ruleCode: "SH002", count: 1 }]);
+    });
+
+    it("detects TRL001-TRL004 violations and respects enforceMonotonicTimestamps / scanForLeakedSecrets", async () => {
+      const server = new AgentGuardMcpServer();
+      const key = "mcp-trail-key";
+      const fakeAws = ["AKIA", "IOSFODNN7EXAMPLE"].join("");
+
+      const trail = new AuditTrail({ secretKey: key });
+      trail.append({ eventType: "prompt_audit", verdict: "allow", timestampMs: 1000 });
+      trail.append({ eventType: "tool_call", verdict: "block", ruleCodes: ["TOOL001"], timestampMs: 2000 });
+      trail.append({ eventType: "output_audit", verdict: "allow", timestampMs: 3000 });
+
+      // TRL001: tampered verdict
+      const tampered = trail.entries().map((e, i) => (i === 1 ? { ...e, verdict: "allow" } : e));
+      const trl1Res = JSON.parse(
+        (await server.processLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1802,
+            method: "tools/call",
+            params: {
+              name: "verify_audit_trail",
+              arguments: { entries: tampered, secretKey: key, requireSignature: true },
+            },
+          }),
+        ))!,
+      );
+      const trl1 = JSON.parse(trl1Res.result.content[0].text);
+      expect(trl1.ok).toBe(false);
+      expect(trl1.verification.firstBrokenSeq).toBe(1);
+      expect(trl1.verification.violations.some((v: any) => v.code === "TRL001")).toBe(true);
+
+      // TRL002: deleted middle entry
+      const deleted = [trail.entries()[0]!, trail.entries()[2]!];
+      const trl2Res = JSON.parse(
+        (await server.processLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1803,
+            method: "tools/call",
+            params: {
+              name: "verify_audit_trail",
+              arguments: { entries: deleted, secretKey: key },
+            },
+          }),
+        ))!,
+      );
+      const trl2 = JSON.parse(trl2Res.result.content[0].text);
+      expect(trl2.ok).toBe(false);
+      expect(trl2.verification.violations.some((v: any) => v.code === "TRL002")).toBe(true);
+
+      // TRL003: wrong secret key
+      const trl3Res = JSON.parse(
+        (await server.processLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1804,
+            method: "tools/call",
+            params: {
+              name: "verify_audit_trail",
+              arguments: { entries: trail.entries(), secretKey: "wrong-key", requireSignature: true },
+            },
+          }),
+        ))!,
+      );
+      const trl3 = JSON.parse(trl3Res.result.content[0].text);
+      expect(trl3.ok).toBe(false);
+      expect(trl3.verification.violations.some((v: any) => v.code === "TRL003")).toBe(true);
+
+      // TRL004: timestamp rollback + leaked secret, then suppressed via flags
+      const skewTrail = new AuditTrail({ redactSecrets: false });
+      skewTrail.append({
+        eventType: "memory_write",
+        verdict: "warn",
+        metadata: { token: fakeAws },
+        timestampMs: 5000,
+      });
+      skewTrail.append({
+        eventType: "output_audit",
+        verdict: "allow",
+        timestampMs: 4000,
+      });
+
+      const trl4FailRes = JSON.parse(
+        (await server.processLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1805,
+            method: "tools/call",
+            params: {
+              name: "verify_audit_trail",
+              arguments: { jsonl: skewTrail.toJsonl() },
+            },
+          }),
+        ))!,
+      );
+      const trl4Fail = JSON.parse(trl4FailRes.result.content[0].text);
+      expect(trl4Fail.ok).toBe(false);
+      expect(
+        trl4Fail.verification.violations.some(
+          (v: any) => v.code === "TRL004" && v.reason === "leaked_secret",
+        ),
+      ).toBe(true);
+      expect(
+        trl4Fail.verification.violations.some(
+          (v: any) => v.code === "TRL004" && v.reason === "timestamp_rollback",
+        ),
+      ).toBe(true);
+
+      const trl4PassRes = JSON.parse(
+        (await server.processLine(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1806,
+            method: "tools/call",
+            params: {
+              name: "verify_audit_trail",
+              arguments: {
+                jsonl: skewTrail.toJsonl(),
+                enforceMonotonicTimestamps: false,
+                scanForLeakedSecrets: false,
+              },
+            },
+          }),
+        ))!,
+      );
+      const trl4Pass = JSON.parse(trl4PassRes.result.content[0].text);
+      expect(trl4Pass.ok).toBe(true);
+    });
+
+    it("returns INVALID_PARAMS for missing or malformed verify_audit_trail arguments", async () => {
+      const server = new AgentGuardMcpServer();
+      const cases = [
+        { id: 1810, arguments: {} },
+        { id: 1811, arguments: { entries: [], jsonl: "" } },
+        { id: 1812, arguments: { entries: "not-array" } },
+        { id: 1813, arguments: { jsonl: 123 } },
+        { id: 1814, arguments: { jsonl: "{invalid-json" } },
+        { id: 1815, arguments: { entries: [], secretKey: 42 } },
+        { id: 1816, arguments: { entries: [], requireSignature: "yes" } },
+        { id: 1817, arguments: { entries: [], enforceMonotonicTimestamps: "no" } },
+        { id: 1818, arguments: { entries: [], scanForLeakedSecrets: 1 } },
+      ];
+
+      for (const tc of cases) {
+        const res = JSON.parse(
+          (await server.processLine(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: tc.id,
+              method: "tools/call",
+              params: { name: "verify_audit_trail", arguments: tc.arguments },
+            }),
+          ))!,
+        );
+        expect(res.error?.code, `Expected INVALID_PARAMS for id=${tc.id}`).toBe(
           JSON_RPC_ERRORS.INVALID_PARAMS,
         );
       }
