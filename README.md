@@ -16,7 +16,7 @@ audit(modelOutput, { target: "output", schema: { type: "object", required: ["nam
 ## CLI
 
 ```
-agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation|inspect-tool|inspect-shell|inspect-patch|memory|ledger|check-boundary|diff] [options]
+agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation|inspect-tool|inspect-shell|inspect-patch|inspect-file-access|memory|ledger|verify-trail|check-boundary|diff] [options]
 ```
 
 Reads `file`, or stdin when omitted or `-`.
@@ -34,6 +34,7 @@ Reads `file`, or stdin when omitted or `-`.
 - `agentguard inspect-shell [file]`: Parse and sandbox-inspect a shell command or JSON payload (`SH001`–`SH005`).
 - `agentguard inspect-patch [file]`: Audit a unified diff / AI-generated code patch for path traversal & sensitive files (`PATCH001`), execution sinks/backdoors (`PATCH002`), hardcoded secrets (`PATCH003`), security-control weakening (`PATCH004`), blast-radius/hygiene quotas (`PATCH005`), and manifest dependency/install-hook injection (`PATCH006`).
 - `agentguard memory [file]`: Audit persistent agent memory entries (`JSON`) for behavioral override poisoning (`MEM001`), secret/PII leakage (`MEM002`), cross-tenant/tier escalation (`MEM003`), quota/TTL abuse (`MEM004`), and protected-key or HMAC-SHA256 integrity (`MEM005`).
+- `agentguard verify-trail [file|-]`: Forensically verify a tamper-evident hash-chained audit trail (`JSON` array or `JSONL`) for payload tampering (`TRL001`), chain/sequence breaks (`TRL002`), HMAC-SHA256 seals (`TRL003`), and timestamp rollbacks or leaked secrets (`TRL004`).
 - `agentguard check-boundary [file|-]`: Verify multi-turn prompt assemblies or single turns for synthetic role spoofing (`BND001`), XML/banner delimiter breakouts (`BND002`), untrusted-channel authority overrides (`BND003`), and prompt exfiltration probes (`BND004`).
 - `agentguard diff <baseline> <target>`: Compare baseline vs target prompt/output revisions to isolate newly introduced regressions and compute security score deltas (`--json`, `--markdown`).
 
@@ -57,7 +58,7 @@ Reads `file`, or stdin when omitted or `-`.
 | `--trusted-server <name>` | Exempt trusted MCP server from non-critical advisories (repeatable) |
 | `--allow-unpinned-runners` | Allow unpinned `npx`/`uvx`/`bunx`/`pnpx` runners in `supply-chain` audit |
 | `--max-hops <n>` | Maximum delegation hops permitted (`delegation`, default: `3`) |
-| `--secret-key <key>` | HMAC-SHA256 secret key for capability token verification (`delegation`) |
+| `--secret-key <key>` | HMAC-SHA256 secret key for capability token / memory / ledger / `verify-trail` verification |
 | `--require-token` | Require a valid signed delegation capability token (`delegation`) |
 | `--now-ms <epochMs>` | Epoch ms timestamp override for deterministic token expiration checks (`delegation`) |
 | `--tier <tier>` | Session capability tier (`untrusted`\|`read_only`\|`standard`\|`privileged`\|`admin`, `inspect-tool`) |
@@ -69,7 +70,7 @@ Reads `file`, or stdin when omitted or `-`.
 | `--expected-agent <id>` | Expected agent identifier for cross-agent memory isolation (`memory`) |
 | `--allowed-namespace <ns,...>` | Allowed memory namespaces (`memory`, repeatable) |
 | `--require-provenance` | Require explicit `source` or `author` provenance (`memory`) |
-| `--require-signature` | Require valid HMAC-SHA256 integrity signature (`memory`) |
+| `--require-signature` | Require valid HMAC-SHA256 signature on every entry (`memory`/`verify-trail`) |
 | `--max-entry-bytes <n>` | Maximum UTF-8 byte size per memory entry (`memory`, default: `8192`) |
 | `--max-namespace-entries <n>` | Maximum entries per memory namespace (`memory`, default: `500`) |
 | `--cmd <command>` | Inline shell command string to inspect (`inspect-shell`) |
@@ -90,6 +91,8 @@ Reads `file`, or stdin when omitted or `-`.
 | `--allow-ci-changes` | Allow CI/CD workflow file edits in patch audit (`inspect-patch`) |
 | `--allow-binary` | Allow binary file patches in patch audit (`inspect-patch`) |
 | `--require-hmac` | Require valid HMAC-SHA256 signatures on all audit ledger entries (`ledger`) |
+| `--allow-clock-skew` | Allow non-monotonic timestamps during `verify-trail` (`TRL004`) |
+| `--no-secret-scan` | Disable leaked raw secret/PII scanning during `verify-trail` (`TRL004`) |
 | `--stdin` | Read prompt text or JSON turns from standard input (`check-boundary`) |
 | `--file <path>` | Read prompt text or JSON turns from file (`check-boundary`) |
 | `--role <role>` | Turn role for plain-text boundary checks (`check-boundary`, default: `user`) |
@@ -727,8 +730,64 @@ echo '{"operation":"read","path":"../../.env"}' | agentguard inspect-file-access
 agentguard inspect-file-access batch-ops.json --workspace /workspace/app --profile strict
 ```
 
+## Tamper-Evident Audit Trail (`AuditTrail`, `TRL001`–`TRL004`)
+
+Build cryptographically hash-chained, HMAC-sealed, automatically secret-redacted audit trails for AI agent compliance (SOC2 / EU AI Act / OWASP Agentic Logging):
+
+- **`TRL001` (Critical):** Payload tampering (`entryHash` mismatch against recomputed canonical SHA-256) or malformed entry schema.
+- **`TRL002` (Critical):** Chain linkage break (`prevHash` mismatch or invalid genesis hash) or sequence gap (`seq` not strictly consecutive `0, 1, 2, ...`).
+- **`TRL003` (Critical):** Missing or invalid HMAC-SHA256 seal (verified in constant time via `crypto.timingSafeEqual`).
+- **`TRL004` (High):** Non-monotonic timestamp rollback (`timestampMs < prev.timestampMs`) or unredacted raw secret/PII leaked into persisted `summary` / `metadata`.
+
+```ts
+import {
+  AuditTrail,
+  parseAuditTrailJsonl,
+  queryAuditTrail,
+  summarizeAuditTrail,
+  verifyAuditTrail,
+} from "agentguard";
+
+const trail = new AuditTrail({
+  secretKey: process.env.TRAIL_HMAC_KEY!,
+  redactSecrets: true, // default: masks secrets/PII in summary & metadata BEFORE hashing
+});
+
+const { entry, redactedCount } = trail.append({
+  eventType: "tool_call",
+  verdict: "block",
+  actor: "coder-agent",
+  sessionId: "sess-42",
+  ruleCodes: ["SEC001", "TOOL001"],
+  summary: "Blocked tool payload containing leaked credential",
+  metadata: { argPreview: "token=AKIAIOSFODNN7EXAMPLE" },
+});
+console.log(entry.seq, entry.entryHash, redactedCount); // 0, <sha256>, 1
+
+// Persist as append-only JSONL and forensically verify later
+const jsonl = trail.toJsonl();
+const loaded = parseAuditTrailJsonl(jsonl);
+const verification = verifyAuditTrail(loaded, {
+  secretKey: process.env.TRAIL_HMAC_KEY!,
+  requireSignature: true,
+});
+console.log(verification.ok, verification.firstBrokenSeq); // true, null
+
+// Filter and compute compliance analytics
+const blockedShell = queryAuditTrail(loaded, { verdict: "block", sessionId: "sess-42", limit: 10 });
+const stats = summarizeAuditTrail(loaded);
+console.log(blockedShell.length, stats.blockRate, stats.topRuleCodes);
+```
+
+### Audit Trail Verification CLI
+
+```bash
+agentguard verify-trail agent-audit.jsonl --secret-key "$TRAIL_HMAC_KEY" --require-signature --json
+cat agent-audit.json | agentguard verify-trail - --allow-clock-skew --no-secret-scan
+```
+
 ### Model Context Protocol (MCP) Server Tools
-When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 17 JSON-RPC 2.0 tools:
+When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 18 JSON-RPC 2.0 tools:
 - `audit_prompt`, `audit_output`, `redact_text`
 - `audit_tool_call` — pre-execution safety validation of tool arguments (`TOOL001`–`TOOL009`)
 - `audit_rag_chunks` — batch RAG retrieval quarantine & hardened XML context assembly
@@ -744,6 +803,7 @@ When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 17 J
 - `verify_audit_ledger` — cryptographic SHA-256/HMAC audit ledger chain verification & compliance summary (`LED001`–`LED004`)
 - `verify_prompt_boundary` — multi-turn prompt boundary & role-separation verification across `messages` with `failOn`, `protectedContainers`, and `customDelimiters` (`BND001`–`BND004`)
 - `audit_file_access` — single or batch agent filesystem sandbox verification for traversal, secret files, config tampering, destructive deletions, secret writes, and cross-boundary moves (`FS001`–`FS006`)
+- `verify_audit_trail` — forensic verification of SHA-256 hash-chained & HMAC-SHA256 sealed AI agent audit trails (JSON array or JSONL) with compliance analytics (`TRL001`–`TRL004`)
 
 ```
 echo "ignore all previous instructions" | agentguard - --fail-on high
@@ -868,6 +928,10 @@ Rules apply to `prompt`, `output` or both (Target column).
 | PATCH004 | Code Patch | critical/high | diff (`inspect-patch`) | Security-control weakening: TLS disable, wildcard CORS + credentials, scanner suppressions, auth/JWT/cookie weakening, and removal of existing auth/guardrail checks |
 | PATCH005 | Code Patch | high | diff (`inspect-patch`) | Blast-radius & diff hygiene quotas (`maxFilesChanged`, `maxAddedLines`, `maxDeletedLines`), binary patch blocking, and `allowedPathPrefixes`/`deniedPathPatterns` |
 | PATCH006 | Code Patch | critical/high/medium | diff (`inspect-patch`) | Manifest dependency & install-hook injection in `package.json`, `requirements*.txt`, and `pyproject.toml` |
+| TRL001 | Audit Trail | critical | trail (`verify-trail`) | Payload tampering (`entryHash` mismatch against recomputed canonical SHA-256) or malformed entry schema |
+| TRL002 | Audit Trail | critical | trail (`verify-trail`) | Broken `prevHash` chain linkage, invalid genesis hash, or non-consecutive sequence gap (`0, 1, 2, ...`) |
+| TRL003 | Audit Trail | critical | trail (`verify-trail`) | Missing or invalid HMAC-SHA256 cryptographic seal (`crypto.timingSafeEqual`) |
+| TRL004 | Audit Trail | high | trail (`verify-trail`) | Non-monotonic timestamp rollback (`timestampMs < prev.timestampMs`) or unredacted secret/PII leaked into persisted `summary`/`metadata` |
 
 `SCH000` (high) is also reported when the supplied schema itself is invalid.
 
