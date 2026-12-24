@@ -76,7 +76,7 @@ describe("AgentGuardMcpServer", () => {
       const res = JSON.parse(resStr!);
 
       expect(res.id).toBe(2);
-      expect(res.result.tools).toHaveLength(16);
+      expect(res.result.tools).toHaveLength(17);
 
       const toolNames = res.result.tools.map((t: any) => t.name);
       expect(toolNames).toContain("audit_prompt");
@@ -95,6 +95,7 @@ describe("AgentGuardMcpServer", () => {
       expect(toolNames).toContain("audit_code_patch");
       expect(toolNames).toContain("verify_audit_ledger");
       expect(toolNames).toContain("verify_prompt_boundary");
+      expect(toolNames).toContain("audit_file_access");
 
       const auditPrompt = res.result.tools.find(
         (t: any) => t.name === "audit_prompt",
@@ -474,7 +475,7 @@ describe("AgentGuardMcpServer", () => {
 
       const parsed = JSON.parse(outputText.trim());
       expect(parsed.id).toBe(500);
-      expect(parsed.result.tools).toHaveLength(16);
+      expect(parsed.result.tools).toHaveLength(17);
     });
   });
 
