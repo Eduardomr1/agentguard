@@ -61,3 +61,5 @@ export * from "./shellGuard.js";
 export * from "./promptBoundaryGuard.js";
 export * from "./patchGuard.js";
 export * from "./auditLedger.js";
+export * from "./auditTrail.js";
+export * from "./fileAccessGuard.js";
