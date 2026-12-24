@@ -33,6 +33,12 @@ import {
   verifyAuditLedger,
 } from "./auditLedger.js";
 import type { LedgerVerificationOptions } from "./auditLedger.js";
+import {
+  parseAuditTrailJsonl,
+  summarizeAuditTrail,
+  verifyAuditTrail,
+} from "./auditTrail.js";
+import type { AuditTrailVerificationOptions } from "./auditTrail.js";
 import { verifyPromptBoundary } from "./promptBoundaryGuard.js";
 import type { PromptBoundaryOptions, PromptMessageTurn } from "./promptBoundaryGuard.js";
 import {
@@ -1096,6 +1102,41 @@ export const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: "verify_audit_trail",
+    description:
+      "Forensically verify a tamper-evident SHA-256 hash-chained (and optionally HMAC-SHA256 sealed) AI agent audit trail (JSON array or JSONL) for payload tampering (TRL001), broken chain/sequence gaps (TRL002), missing/invalid HMAC seals (TRL003), and timestamp rollbacks or leaked raw secrets (TRL004), returning compliance analytics",
+    inputSchema: {
+      type: "object",
+      properties: {
+        entries: {
+          type: "array",
+          items: { type: "object" },
+          description: "Array of AuditTrailEntry objects (provide either 'entries' or 'jsonl')",
+        },
+        jsonl: {
+          type: "string",
+          description: "Newline-delimited JSON (JSONL) or JSON array string of audit trail entries",
+        },
+        secretKey: {
+          type: "string",
+          description: "HMAC-SHA256 secret key used to verify entry seals (TRL003)",
+        },
+        requireSignature: {
+          type: "boolean",
+          description: "Require every entry to carry a valid HMAC-SHA256 seal (TRL003, default: false)",
+        },
+        enforceMonotonicTimestamps: {
+          type: "boolean",
+          description: "Require non-decreasing timestamps across entries (TRL004, default: true)",
+        },
+        scanForLeakedSecrets: {
+          type: "boolean",
+          description: "Scan persisted summary and metadata strings for unredacted secrets/PII (TRL004, default: true)",
+        },
+      },
+    },
+  },
 ];
 
 export class AgentGuardMcpServer {
@@ -1451,6 +1492,10 @@ export class AgentGuardMcpServer {
 
     if (name === "audit_file_access") {
       return this.handleAuditFileAccess(args);
+    }
+
+    if (name === "verify_audit_trail") {
+      return this.handleVerifyAuditTrail(args);
     }
 
     if (typeof args.text !== "string") {
@@ -2723,6 +2768,96 @@ export class AgentGuardMcpServer {
         message: err?.message || "Invalid parameters for audit_file_access",
       };
     }
+  }
+
+  private handleVerifyAuditTrail(
+    args: any,
+  ): { content: Array<{ type: "text"; text: string }> } {
+    const hasEntries = args.entries !== undefined;
+    const hasJsonl = args.jsonl !== undefined;
+
+    if (!hasEntries && !hasJsonl) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'entries' or 'jsonl' is required for verify_audit_trail",
+      };
+    }
+    if (hasEntries && hasJsonl) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Provide either 'entries' or 'jsonl' for verify_audit_trail, not both",
+      };
+    }
+    if (hasEntries && !Array.isArray(args.entries)) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'entries' must be an array",
+      };
+    }
+    if (hasJsonl && typeof args.jsonl !== "string") {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'jsonl' must be a string",
+      };
+    }
+    if (args.secretKey !== undefined && typeof args.secretKey !== "string") {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: "Tool argument 'secretKey' must be a string",
+      };
+    }
+    for (const boolKey of [
+      "requireSignature",
+      "enforceMonotonicTimestamps",
+      "scanForLeakedSecrets",
+    ] as const) {
+      if (args[boolKey] !== undefined && typeof args[boolKey] !== "boolean") {
+        throw {
+          code: JSON_RPC_ERRORS.INVALID_PARAMS,
+          message: `Tool argument '${boolKey}' must be a boolean`,
+        };
+      }
+    }
+
+    let entries: unknown[];
+    try {
+      entries = hasJsonl ? parseAuditTrailJsonl(args.jsonl) : args.entries;
+    } catch (err: any) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message: err?.message || "Failed to parse audit trail JSONL",
+      };
+    }
+
+    const opts: AuditTrailVerificationOptions = {
+      ...(typeof args.secretKey === "string" ? { secretKey: args.secretKey } : {}),
+      ...(typeof args.requireSignature === "boolean"
+        ? { requireSignature: args.requireSignature }
+        : {}),
+      ...(typeof args.enforceMonotonicTimestamps === "boolean"
+        ? { enforceMonotonicTimestamps: args.enforceMonotonicTimestamps }
+        : {}),
+      ...(typeof args.scanForLeakedSecrets === "boolean"
+        ? { scanForLeakedSecrets: args.scanForLeakedSecrets }
+        : {}),
+    };
+
+    const verification = verifyAuditTrail(entries, opts);
+    const summary = summarizeAuditTrail(entries);
+
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({
+            ok: verification.ok,
+            valid: verification.valid,
+            verification,
+            summary,
+          }),
+        },
+      ],
+    };
   }
 
   /**
