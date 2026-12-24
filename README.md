@@ -693,8 +693,42 @@ agentguard ledger audit.jsonl --secret-key "$LEDGER_HMAC_KEY" --require-hmac --j
 agentguard ledger audit.jsonl --secret-key "$LEDGER_HMAC_KEY" --markdown -
 ```
 
+## Filesystem Access & Sandbox Guard (`FileAccessGuard`, `FS001`–`FS006`)
+
+Pre-execution guard for LLM agent filesystem operations (`read`, `write`, `append`, `delete`, `move`, `copy`, `list`, `mkdir`, `chmod`) across POSIX and Windows paths:
+
+- **`FS001` — Path Traversal, Null-Byte Smuggling & Workspace Containment:** Normalizes `file://` URIs, iterative `%XX` URL-encoding, backslashes, UNC shares, and Windows drive letters, preventing prefix-collision escapes (`/app` vs `/app-secret`), read-only profile mutations, and allow/deny path violations.
+- **`FS002` — Sensitive Credential & Secret File Protection:** Blocks access to `.env*`, `.ssh/*`, private keys (`*.pem`, `*.key`, `id_rsa`, `id_ed25519`), `.aws/credentials`, `.npmrc`, `kubeconfig`, `/etc/shadow`, Windows `SAM`, and cloud service-account JSONs.
+- **`FS003` — VCS, CI/CD, Shell & Agent Config Tampering:** Prevents agents from mutating `.git/hooks/*`, `.git/config`, `.mcp.json`, `.bashrc`/`.zshrc`, `.cursorrules`, `.vscode/tasks.json`, and `.github/workflows/*` (with optional `allowCiChanges`).
+- **`FS004` — Destructive & Bulk Operation Guard:** Blocks root/workspace deletion, wildcard glob deletion (`*`, `**`), system directory mutation (`/etc`, `C:/Windows`), and enforces batch operation and deletion caps (`maxBatchOperations`, `maxDeletionsPerBatch`).
+- **`FS005` — Write Payload Size, Extension & Secret Scanning:** Enforces `maxWriteBytes`, blocks executable/script extensions under `strict` profile or `deniedExtensions`, and scans written text for hardcoded secrets with automatic `redactedContent`.
+- **`FS006` — Cross-Boundary Exfiltration & Permission Escalation:** Validates `move`/`copy` destinations against workspace exfiltration and blocks dangerous `chmod` modes (`0777`, `4755`, `u+s`, `o+w`).
+
+```ts
+import { FileAccessGuard } from "agentguard";
+
+const fsGuard = new FileAccessGuard({
+  workspaceRoot: "/workspace/app",
+  profile: "strict",
+  allowedPathPrefixes: ["src", "docs"],
+});
+
+const verdict = fsGuard.audit({
+  operation: "write",
+  path: "src/index.ts",
+  content: "export const ok = true;\n",
+});
+```
+
+### Filesystem Access CLI
+
+```bash
+echo '{"operation":"read","path":"../../.env"}' | agentguard inspect-file-access - --workspace /workspace/app --json
+agentguard inspect-file-access batch-ops.json --workspace /workspace/app --profile strict
+```
+
 ### Model Context Protocol (MCP) Server Tools
-When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 16 JSON-RPC 2.0 tools:
+When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 17 JSON-RPC 2.0 tools:
 - `audit_prompt`, `audit_output`, `redact_text`
 - `audit_tool_call` — pre-execution safety validation of tool arguments (`TOOL001`–`TOOL009`)
 - `audit_rag_chunks` — batch RAG retrieval quarantine & hardened XML context assembly
@@ -709,6 +743,7 @@ When started with `agentguard --mcp` (`agentguard-mcp`), the server exposes 16 J
 - `audit_code_patch` — unified diff / AI-generated code patch security & blast-radius auditing (`PATCH001`–`PATCH006`)
 - `verify_audit_ledger` — cryptographic SHA-256/HMAC audit ledger chain verification & compliance summary (`LED001`–`LED004`)
 - `verify_prompt_boundary` — multi-turn prompt boundary & role-separation verification across `messages` with `failOn`, `protectedContainers`, and `customDelimiters` (`BND001`–`BND004`)
+- `audit_file_access` — single or batch agent filesystem sandbox verification for traversal, secret files, config tampering, destructive deletions, secret writes, and cross-boundary moves (`FS001`–`FS006`)
 
 ```
 echo "ignore all previous instructions" | agentguard - --fail-on high
