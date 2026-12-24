@@ -46,6 +46,11 @@ import {
   summarizeAuditLedger,
   verifyAuditLedger,
 } from "./auditLedger.js";
+import {
+  parseAuditTrailJsonl,
+  summarizeAuditTrail,
+  verifyAuditTrail,
+} from "./auditTrail.js";
 import { verifyPromptBoundary } from "./promptBoundaryGuard.js";
 import type { PromptBoundaryInput, PromptMessageTurn } from "./promptBoundaryGuard.js";
 import {
@@ -61,7 +66,7 @@ import type {
 import type { Category, PolicyConfig, Severity, Target } from "./types.js";
 import { AgentGuardWatcher } from "./watch.js";
 
-const USAGE = `agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation|inspect-tool|inspect-shell|inspect-patch|inspect-file-access|memory|ledger|check-boundary|diff] [options]
+const USAGE = `agentguard [file|-|scan|watch|fuzz|session|rag|supply-chain|delegation|inspect-tool|inspect-shell|inspect-patch|inspect-file-access|memory|ledger|verify-trail|check-boundary|diff] [options]
 
 Commands:
   agentguard [file|-]            audit a single file or stdin
@@ -78,6 +83,7 @@ Commands:
   agentguard inspect-file-access [file|-] audit agent filesystem operations JSON for traversal, secrets & tampering (FS001-FS006)
   agentguard memory [file]       audit persistent agent memory entries (JSON) for poisoning, leaks & integrity
   agentguard ledger [file|-]     verify SHA-256/HMAC audit ledger chain (JSON/JSONL, LED001-LED004)
+  agentguard verify-trail [file|-] verify tamper-evident audit trail JSON/JSONL chain (TRL001-TRL004)
   agentguard check-boundary [file|-] verify multi-turn prompt boundaries & role separation (BND001-BND004)
   agentguard diff <base> <new>   compare baseline vs target prompt/output for newly introduced regressions
 
@@ -107,7 +113,7 @@ Options:
   --trusted-server <name>        exempt trusted MCP server from non-critical advisories (repeatable)
   --allow-unpinned-runners       allow unpinned npx/uvx/bunx/pnpx runners in supply-chain audit
   --max-hops <n>                 maximum delegation hops permitted (delegation, default: 3)
-  --secret-key <key>             HMAC-SHA256 key for capability token / memory signature verification
+  --secret-key <key>             HMAC-SHA256 key for capability token / memory / ledger / verify-trail verification
   --require-token                require a signed capability token (delegation)
   --now-ms <epochMs>             timestamp override for token/signature expiration checks
   --tier <tier>                  session capability tier (untrusted|read_only|standard|privileged|admin)
@@ -119,7 +125,7 @@ Options:
   --expected-agent <id>          expected agent ID for cross-agent memory isolation (memory)
   --allowed-namespace <ns,...>   allowed memory namespaces (memory, repeatable)
   --require-provenance           require explicit source or author on memory entries (memory)
-  --require-signature            require valid HMAC-SHA256 signature on memory entries (memory)
+  --require-signature            require valid HMAC-SHA256 signature on entries (memory/verify-trail)
   --max-entry-bytes <n>          maximum UTF-8 byte size per memory entry (memory, default: 8192)
   --max-namespace-entries <n>    maximum entries per memory namespace (memory, default: 500)
   --cmd <command>                inline shell command string to inspect (inspect-shell)
@@ -141,6 +147,8 @@ Options:
   --max-write-bytes <n>          maximum write payload bytes permitted (inspect-file-access, default: 1048576)
   --allow-binary                 allow binary file patches in patch audit (inspect-patch)
   --require-hmac                 require valid HMAC-SHA256 signatures on all ledger entries (ledger)
+  --allow-clock-skew             disable monotonic timestamp check TRL004 (verify-trail)
+  --no-secret-scan               disable leaked secret/PII scan TRL004 (verify-trail)
   --stdin                        read prompt text or JSON turns from stdin (check-boundary)
   --file <path>                  read prompt text or JSON turns from file (check-boundary)
   --role <role>                  turn role for plain-text checks (check-boundary, default: user)
@@ -240,6 +248,8 @@ export async function runCli(
         "max-write-bytes": { type: "string" },
         "allow-binary": { type: "boolean", default: false },
         "require-hmac": { type: "boolean", default: false },
+        "allow-clock-skew": { type: "boolean", default: false },
+        "no-secret-scan": { type: "boolean", default: false },
         stdin: { type: "boolean", default: false },
         file: { type: "string" },
         role: { type: "string" },
@@ -1360,6 +1370,70 @@ export async function runCli(
     }
 
     return verdict.ok ? 0 : 1;
+  }
+
+  // Tamper-evident hash-chained audit trail verification command (TRL001-TRL004)
+  if (positionals[0] === "verify-trail") {
+    const src = positionals[1] ?? "-";
+    let content = "";
+    try {
+      content = readSrc(src);
+    } catch (e) {
+      logErr(`Error reading audit trail input: ${(e as Error).message}`);
+      return 2;
+    }
+
+    if (!content.trim()) {
+      logErr("Audit trail input is empty. Provide a JSON/JSONL trail file or stdin '-'.");
+      return 2;
+    }
+
+    let entries: unknown[];
+    try {
+      entries = parseAuditTrailJsonl(content);
+    } catch (e) {
+      logErr(`Invalid audit trail JSON/JSONL: ${(e as Error).message}`);
+      return 2;
+    }
+
+    const verification = verifyAuditTrail(entries, {
+      ...(values["secret-key"] !== undefined ? { secretKey: values["secret-key"] } : {}),
+      ...(values["require-signature"] ? { requireSignature: true } : {}),
+      enforceMonotonicTimestamps: !values["allow-clock-skew"],
+      scanForLeakedSecrets: !values["no-secret-scan"],
+    });
+    const summary = summarizeAuditTrail(entries);
+
+    if (values.json) {
+      logOut(
+        JSON.stringify(
+          {
+            ok: verification.ok,
+            valid: verification.valid,
+            verification,
+            summary,
+          },
+          null,
+          2,
+        ),
+      );
+    } else {
+      logOut("=== AgentGuard Audit Trail Verification ===");
+      const brokenLabel =
+        verification.firstBrokenSeq === null ? "none" : `#${verification.firstBrokenSeq}`;
+      logOut(
+        `Status: ${verification.ok ? "VERIFIED" : "FAILED"} | Entries: ${verification.verifiedEntries}/${verification.totalEntries} | First Broken Seq: ${brokenLabel} | Head: ${verification.headHash.slice(0, 12)}`,
+      );
+      logOut(
+        `Verdicts: Allow ${summary.byVerdict.allow} | Warn ${summary.byVerdict.warn} | Block ${summary.byVerdict.block} | Block Rate: ${(summary.blockRate * 100).toFixed(1)}%`,
+      );
+      logOut(`Summary: ${verification.summary}`);
+      for (const v of verification.violations) {
+        logOut(`- [${v.severity.toUpperCase()}] ${v.code} (seq=${v.seq}) ${v.message}`);
+      }
+    }
+
+    return verification.ok ? 0 : 1;
   }
 
   // Security regression diff command comparing baseline vs target files
